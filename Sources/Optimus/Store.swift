@@ -72,6 +72,15 @@ final class AppStore: ObservableObject {
         text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/usage"
     }
 
+    /// What `/clear` or `/clear stop` asks for, or nil for anything else.
+    /// The value says whether to stop the task as well.
+    static func clearCommand(_ text: String) -> Bool? {
+        let words = text.lowercased().split(whereSeparator: \.isWhitespace)
+        if words == ["/clear"] { return false }
+        if words == ["/clear", "stop"] { return true }
+        return nil
+    }
+
     /// Prompts typed but not yet started, per project, so switching views doesn't lose them.
     var promptDrafts: [UUID: String] = [:]
 
@@ -100,6 +109,8 @@ final class AppStore: ObservableObject {
 
     private var tails: [UUID: TailState] = [:]
     private var dirty = false
+    /// Tasks to clear as soon as their running pass has stopped.
+    private var clearWhenStopped: Set<UUID> = []
     /// Set when loading corrected saved data, so the correction is written back.
     private var repairedOnLoad = false
     private var timer: Timer?
@@ -299,7 +310,7 @@ final class AppStore: ObservableObject {
             tasks[i].runs[task.runs.count - 1].turns = 0
             tasks[i].runs[task.runs.count - 1].costUSD = 0
             tasks[i].runs[task.runs.count - 1].sessionCost = nil
-            events += Self.promptEvents(last.prompt, auto: last.auto, images: last.images)
+            if last.clearedOffset == nil { events += Self.promptEvents(last.prompt, auto: last.auto, images: last.images) }
             transcripts[task.id] = events
             tails[task.id] = TailState(runIndex: task.runs.count - 1)
         }
@@ -440,6 +451,38 @@ final class AppStore: ObservableObject {
         default:
             break
         }
+    }
+
+    /// Empties the task's history. Logs and costs are kept; only what the task shows and
+    /// remembers goes. A running task carries on, unless `stopping`, which ends it first.
+    func clearHistory(_ id: UUID, stopping: Bool = false) {
+        guard let i = index(id) else { return }
+        if stopping {
+            tasks[i].pendingPrompts.removeAll()
+            if tasks[i].status == .running {
+                clearWhenStopped.insert(id)
+                stop(id)
+            } else if tasks[i].status == .queued {
+                stop(id)
+            }
+        }
+        let running = tasks[i].status == .running
+        for n in tasks[i].runs.indices { tasks[i].runs[n].cleared = true }
+        if running, let tail = tails[id], tail.runIndex < tasks[i].runs.count {
+            // The pass in progress stays, minus everything it has shown so far.
+            tasks[i].runs[tail.runIndex].cleared = nil
+            tasks[i].runs[tail.runIndex].clearedOffset = tail.offset - UInt64(tail.buffer.count)
+        } else {
+            // Nothing is running, so the next message starts a new session with no memory of this one.
+            tasks[i].sessionID = nil
+            tasks[i].activity = ""
+        }
+        tasks[i].summary = nil
+        tasks[i].lastMessage = ""
+        tasks[i].unread = false
+        transcripts[id] = [TranscriptEvent(kind: .note(running && !stopping
+            ? "History cleared. The current pass is still running."
+            : "History cleared."))]
     }
 
     func deleteTask(_ id: UUID) {
@@ -636,8 +679,10 @@ final class AppStore: ObservableObject {
     }
 
     private static func appendRun(_ run: RunRecord, into events: inout [TranscriptEvent]) {
-        events += promptEvents(run.prompt, auto: run.auto, images: run.images)
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: run.logPath)) {
+        if run.cleared == true { return }
+        if run.clearedOffset == nil { events += promptEvents(run.prompt, auto: run.auto, images: run.images) }
+        if var data = try? Data(contentsOf: URL(fileURLWithPath: run.logPath)) {
+            if let skip = run.clearedOffset { data = data.dropFirst(Int(min(skip, UInt64(data.count)))) }
             for line in data.split(separator: 0x0A) {
                 StreamParser.ingest(StreamParser.parse(Data(line)), into: &events)
             }
@@ -765,6 +810,7 @@ final class AppStore: ObservableObject {
 
         let now = Date()
         var record = RunRecord(prompt: pending.text, auto: pending.auto, logPath: log.path, startedAt: now)
+        if task.sessionID == nil { record.newSession = true }
         record.images = pending.images
         tasks[i].runs.append(record)
         tasks[i].pid = pid
@@ -816,16 +862,29 @@ final class AppStore: ObservableObject {
         }
         guard !chunk.isEmpty || (flush && !tail.buffer.isEmpty) else { return false }
 
+        // Where the first buffered line starts in the log.
+        var position = tail.offset - UInt64(tail.buffer.count)
         tail.offset += UInt64(chunk.count)
         tail.buffer.append(chunk)
         var events = transcripts[id] ?? []
         var task = tasks[i]
+        // After a relaunch the log is read again from the top for its cost and turn counts;
+        // lines from before a `/clear` are counted but not shown.
+        let hiddenBefore = task.runs[tail.runIndex].clearedOffset ?? 0
+        var discarded: [TranscriptEvent] = []
         var lines = tail.buffer.split(separator: 0x0A, omittingEmptySubsequences: false).map { Data($0) }
         // Whatever follows the last newline is an unfinished line; keep it for next time.
         tail.buffer = flush ? Data() : (lines.popLast() ?? Data())
-        for line in lines where !line.isEmpty {
+        for line in lines {
+            let start = position
+            position += UInt64(line.count) + 1
+            guard !line.isEmpty else { continue }
             let items = StreamParser.parse(line)
-            StreamParser.ingest(items, into: &events)
+            if start < hiddenBefore {
+                StreamParser.ingest(items, into: &discarded)
+            } else {
+                StreamParser.ingest(items, into: &events)
+            }
             for item in items { apply(item, to: &task, tail: &tail) }
         }
         task.updatedAt = Date()
@@ -973,6 +1032,7 @@ final class AppStore: ObservableObject {
         }
         tasks[i] = task
         transcripts[id] = events
+        if clearWhenStopped.remove(id) != nil { clearHistory(id) }
         if let notify { self.notify(title: "\(notify): \(task.title)", body: plainSnippet(task.lastMessage), taskID: id) }
         if task.status != .queued { refreshCredits() }
         startQueued()

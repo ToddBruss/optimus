@@ -120,6 +120,12 @@ struct RunRecord: Codable, Hashable {
     var costUSD: Double = 0
     /// The session's running total as this run reported it. Nil if the run reported none.
     var sessionCost: Double?
+    /// True when the run began a new session rather than continuing the one before it.
+    var newSession: Bool?
+    /// True once the run has been cleared from the task's history. Its log and cost are kept.
+    var cleared: Bool?
+    /// Cleared while it was running: log bytes before this point stay out of the history.
+    var clearedOffset: UInt64?
     var turns: Int = 0
     var errorNote: String?
     var images: [String]?
@@ -167,8 +173,14 @@ struct AgentTask: Identifiable, Codable {
 
     /// The part of a reported session total that is new since the runs before `index`.
     func costAdded(byRun index: Int, reporting total: Double) -> Double {
-        let before = runs[..<index].last { $0.sessionCost != nil }?.sessionCost ?? 0
-        // A total below the earlier one means the session started over.
+        var before = 0.0
+        if runs[index].newSession != true {
+            for run in runs[..<index].reversed() {
+                if let cost = run.sessionCost { before = cost; break }
+                if run.newSession == true { break }
+            }
+        }
+        // A total below the earlier one also means the session started over.
         return total >= before ? total - before : total
     }
 

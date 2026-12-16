@@ -714,6 +714,12 @@ struct TaskDetailView: View {
             store.showUsage()
             return
         }
+        if let stopping = AppStore.clearCommand(trimmedReply) {
+            reply = ""
+            recall.reset()
+            store.clearHistory(task.id, stopping: stopping)
+            return
+        }
         guard !trimmedReply.isEmpty || !images.isEmpty else { return }
         let text = trimmedReply.isEmpty ? "Take a look at the attached image\(images.count == 1 ? "" : "s")." : trimmedReply
         store.send(text, to: task.id, images: images)

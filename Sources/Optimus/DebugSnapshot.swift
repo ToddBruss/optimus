@@ -6,6 +6,14 @@ import AppKit
 @MainActor
 enum DebugSnapshot {
     static func runIfRequested() {
+        // OPTIMUS_TEST_CLEAR=<task id>,<task id>: clears those tasks' histories, as `/clear` does.
+        if let ids = ProcessInfo.processInfo.environment["OPTIMUS_TEST_CLEAR"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                for id in ids.split(separator: ",").compactMap({ UUID(uuidString: String($0)) }) {
+                    AppStore.shared.clearHistory(id)
+                }
+            }
+        }
         guard let prefix = ProcessInfo.processInfo.environment["OPTIMUS_SNAPSHOT"], !prefix.isEmpty else { return }
         let store = AppStore.shared
         let steps: [(String, () -> Void)] = [

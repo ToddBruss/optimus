@@ -230,6 +230,8 @@ struct UsageView: View {
                 }
             }
         }
+        // Side-by-side cards take the height of the taller one.
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var reportSection: some View {
@@ -389,7 +391,7 @@ struct UsageCard<Content: View>: View {
             content
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
     }
 }
