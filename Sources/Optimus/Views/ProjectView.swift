@@ -198,8 +198,13 @@ struct NewTaskView: View {
 
                 HStack(spacing: 12) {
                     AttachImageButton { images += $0 }
-                    if !shortcuts.isEmpty {
-                        Menu {
+                    Menu {
+                            Button {
+                                store.showUsage()
+                            } label: {
+                                Label("/usage — show Claude Code usage", systemImage: "chart.bar")
+                            }
+                            if !shortcuts.isEmpty { Divider() }
                             ForEach(shortcuts) { item in
                                 Button {
                                     prompt = "/\(item.name) " + prompt
@@ -211,8 +216,7 @@ struct NewTaskView: View {
                             Label("Skills & Commands", systemImage: "wand.and.stars")
                         }
                         .fixedSize()
-                        .help("Start the prompt with one of this project's skills or commands")
-                    }
+                        .help("Start the prompt with one of this project's skills or commands, or show usage")
                     Spacer()
                     Button {
                         start()
@@ -310,6 +314,11 @@ struct NewTaskView: View {
     }
 
     private func start() {
+        if AppStore.isUsageCommand(trimmed) {
+            prompt = ""
+            store.showUsage()
+            return
+        }
         guard !trimmed.isEmpty || !images.isEmpty else { return }
         let text = trimmed.isEmpty ? "Take a look at the attached image\(images.count == 1 ? "" : "s")." : trimmed
         // Remember the choices as this project's defaults.
@@ -700,6 +709,11 @@ struct TaskDetailView: View {
     }
 
     private func sendReply() {
+        if AppStore.isUsageCommand(trimmedReply) {
+            reply = ""
+            store.showUsage()
+            return
+        }
         guard !trimmedReply.isEmpty || !images.isEmpty else { return }
         let text = trimmedReply.isEmpty ? "Take a look at the attached image\(images.count == 1 ? "" : "s")." : trimmedReply
         store.send(text, to: task.id, images: images)

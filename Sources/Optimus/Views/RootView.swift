@@ -110,6 +110,19 @@ struct SidebarView: View {
     }
 
     private var footer: some View {
+        VStack(spacing: 0) {
+            if store.credits != nil {
+                CreditSummary()
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .overlay(alignment: .top) { Divider() }
+            }
+            statusButton
+        }
+        .background(.bar)
+    }
+
+    private var statusButton: some View {
         Button {
             openWindow(id: "status")
         } label: {
@@ -132,7 +145,6 @@ struct SidebarView: View {
         }
         .buttonStyle(.plain)
         .help("Open the status window")
-        .background(.bar)
         .overlay(alignment: .top) { Divider() }
     }
 

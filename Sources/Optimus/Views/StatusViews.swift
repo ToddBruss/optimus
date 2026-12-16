@@ -241,6 +241,9 @@ struct StatusWindowView: View {
     var body: some View {
         VStack(spacing: 0) {
             StatusSummaryBar()
+            if store.credits != nil {
+                CreditSummary().padding(.horizontal, 14).padding(.bottom, 10)
+            }
             Divider()
             StatusList { id in
                 store.reveal(id)
@@ -280,6 +283,9 @@ struct MenuBarView: View {
     var body: some View {
         VStack(spacing: 0) {
             StatusSummaryBar()
+            if store.credits != nil {
+                CreditSummary().padding(.horizontal, 14).padding(.bottom, 10)
+            }
             Divider()
             StatusList(recentLimit: 5) { id in
                 store.reveal(id)
@@ -290,6 +296,7 @@ struct MenuBarView: View {
             HStack {
                 Button("Open Optimus") { showMain() }
                 Button("Status Window") { openWindow(id: "status") }
+                Button("Usage") { store.showUsage() }
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }
             }

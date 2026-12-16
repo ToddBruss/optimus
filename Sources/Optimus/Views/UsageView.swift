@@ -54,10 +54,11 @@ struct UsageView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                if let credits = store.credits { creditsSection(credits) }
                 accountSection
+                reportSection
                 spendSection
                 if !byProject.isEmpty || !models.isEmpty { breakdownSection }
-                reportSection
             }
             .padding(20)
             .frame(maxWidth: 980, alignment: .leading)
@@ -77,6 +78,8 @@ struct UsageView: View {
             }
         }
         .task { await refresh() }
+        // Asking for /usage again while already here (menu, ⌘U, typing it) refreshes the numbers.
+        .onReceive(store.usageRequested) { Task { await refresh() } }
     }
 
     // MARK: - Sections
@@ -106,10 +109,44 @@ struct UsageView: View {
     }
 
     private var balanceNote: String {
-        if account.signIn == "claude.ai" || account.plan != nil {
-            return "Claude Code doesn't report a dollar balance for subscription plans, so there is no “amount left” to show. The dollar figures below are what the same usage would cost at list API prices, not what you are billed."
+        if store.credits != nil {
+            return "The credit figures above are the account's own, across every device and session. The task figures below are Claude Code's estimate for Optimus tasks only, at list prices, so the two won't match exactly."
         }
-        return "Claude Code doesn't report an account balance. The dollar figures below are estimates at list API prices."
+        return "Claude Code hasn't reported usage credits for this account. The dollar figures below are its estimates for Optimus tasks at list API prices."
+    }
+
+    private func creditsSection(_ credits: UsageCredits) -> some View {
+        UsageCard(title: "Usage credits") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(credits.money(credits.remaining))
+                        .font(.system(size: 34, weight: .semibold, design: .rounded))
+                    Text("left of \(credits.money(credits.limit))")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(Int(credits.percent.rounded()))% used")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(CreditBar.color(for: credits))
+                }
+                CreditBar(credits: credits, height: 12)
+                HStack(spacing: 6) {
+                    Text("\(credits.money(credits.used)) spent")
+                    if let reset = credits.resetsOn {
+                        Text("· Resets \(reset.formatted(Date.FormatStyle(timeZone: TimeZone(identifier: "UTC")!).month(.abbreviated).day().year()))")
+                    }
+                    Spacer()
+                    Text("Checked \(credits.fetchedAt.formatted(date: .omitted, time: .shortened))")
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                if credits.limitReached {
+                    Label("The spending limit has been reached.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                }
+            }
+        }
     }
 
     private var spendSection: some View {
@@ -263,11 +300,11 @@ struct UsageView: View {
         guard !loading else { return }
         loading = true
         defer { loading = false }
-        let logPaths = store.tasks.flatMap { $0.runs.map(\.logPath) }
+        let logPaths = store.tasks.map { $0.runs.map(\.logPath) }
         let directory = store.supportDir
         let environment = AppStore.childEnvironment()
         guard let claude = store.resolveClaudePath() else {
-            models = await Task.detached { UsageService.modelTotals(logPaths: logPaths) }.value
+            models = await Task.detached { UsageService.modelTotals(logsByTask: logPaths) }.value
             return
         }
         async let fetchedAccount = Task.detached {
@@ -276,11 +313,67 @@ struct UsageView: View {
         async let fetchedReport = Task.detached {
             UsageService.report(claude: claude, directory: directory, environment: environment)
         }.value
-        async let fetchedModels = Task.detached { UsageService.modelTotals(logPaths: logPaths) }.value
+        async let fetchedModels = Task.detached { UsageService.modelTotals(logsByTask: logPaths) }.value
         account = await fetchedAccount
         report = await fetchedReport
+        // Asking for the report made Claude Code re-check the account; pick up the fresh figures.
+        store.refreshCredits(fetch: false)
         models = await fetchedModels
         updatedAt = Date()
+    }
+}
+
+/// The credit meter: how much of the account's usage credits has been spent.
+struct CreditBar: View {
+    let credits: UsageCredits
+    var height: CGFloat = 6
+
+    static func color(for credits: UsageCredits) -> Color {
+        if credits.percent >= credits.criticalAt { return .red }
+        if credits.percent >= credits.warningAt { return .orange }
+        return .accentColor
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.12))
+                Capsule()
+                    .fill(Self.color(for: credits))
+                    .frame(width: max(height, geometry.size.width * credits.percent / 100))
+            }
+        }
+        .frame(height: height)
+        .accessibilityLabel("Usage credits")
+        .accessibilityValue("\(Int(credits.percent.rounded())) percent used")
+    }
+}
+
+/// A one-glance version for the sidebar and status window.
+struct CreditSummary: View {
+    @EnvironmentObject var store: AppStore
+
+    var body: some View {
+        if let credits = store.credits {
+            Button {
+                store.showUsage()
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("\(credits.money(credits.remaining)) left")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        Text("\(Int(credits.percent.rounded()))% of \(credits.money(credits.limit))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    CreditBar(credits: credits)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Usage credits · \(credits.money(credits.used)) spent · open Usage")
+        }
     }
 }
 

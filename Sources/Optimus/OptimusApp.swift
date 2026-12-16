@@ -31,6 +31,8 @@ struct OptimusApp: App {
             }
             CommandGroup(after: .windowArrangement) {
                 OpenStatusWindowButton()
+                Button("Usage") { store.showUsage() }
+                    .keyboardShortcut("u")
             }
         }
 

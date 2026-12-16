@@ -116,7 +116,10 @@ struct RunRecord: Codable, Hashable {
     var logPath: String
     var startedAt: Date
     var endedAt: Date?
+    /// What this run added. Claude Code reports a running total for the whole session.
     var costUSD: Double = 0
+    /// The session's running total as this run reported it. Nil if the run reported none.
+    var sessionCost: Double?
     var turns: Int = 0
     var errorNote: String?
     var images: [String]?
@@ -161,6 +164,26 @@ struct AgentTask: Identifiable, Codable {
     var finishedAt: Date?
 
     var costUSD: Double { runs.reduce(0) { $0 + $1.costUSD } }
+
+    /// The part of a reported session total that is new since the runs before `index`.
+    func costAdded(byRun index: Int, reporting total: Double) -> Double {
+        let before = runs[..<index].last { $0.sessionCost != nil }?.sessionCost ?? 0
+        // A total below the earlier one means the session started over.
+        return total >= before ? total - before : total
+    }
+
+    /// Runs saved before session totals were understood hold the running total as their cost.
+    @discardableResult
+    mutating func repairRunCosts() -> Bool {
+        var changed = false
+        for index in runs.indices where runs[index].sessionCost == nil && runs[index].costUSD > 0 {
+            let total = runs[index].costUSD
+            runs[index].costUSD = costAdded(byRun: index, reporting: total)
+            runs[index].sessionCost = total
+            changed = true
+        }
+        return changed
+    }
     var turns: Int { runs.reduce(0) { $0 + $1.turns } }
 }
 

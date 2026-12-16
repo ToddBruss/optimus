@@ -35,6 +35,43 @@ final class AppStore: ObservableObject {
 
     /// Asks whichever view can to bring the main window forward (it may have been closed).
     let showMainWindow = PassthroughSubject<Void, Never>()
+    /// Usage credits on the account, as Claude Code last reported them.
+    @Published var credits: UsageCredits? = UsageService.credits()
+    private var creditsRefreshing = false
+
+    /// Updates the credit figures. With `fetch`, Claude Code is asked for /usage first (which
+    /// costs nothing and makes it re-check the account); without, the saved figures are re-read.
+    func refreshCredits(fetch: Bool = true) {
+        guard !creditsRefreshing else { return }
+        let claude = fetch ? resolveClaudePath() : nil
+        let directory = supportDir
+        let environment = Self.childEnvironment()
+        creditsRefreshing = true
+        Task.detached {
+            if let claude { _ = UsageService.report(claude: claude, directory: directory, environment: environment) }
+            let credits = UsageService.credits()
+            await MainActor.run {
+                if AppStore.shared.credits != credits { AppStore.shared.credits = credits }
+                AppStore.shared.creditsRefreshing = false
+            }
+        }
+    }
+
+    /// Fired whenever the user asks for usage, so an already-open Usage page refreshes.
+    let usageRequested = PassthroughSubject<Void, Never>()
+
+    /// Shows Claude Code's usage report. Typing /usage in a message box lands here too.
+    func showUsage() {
+        selection = .usage
+        showMainWindow.send()
+        usageRequested.send()
+    }
+
+    /// True for input that should open the Usage page rather than be sent to a task.
+    static func isUsageCommand(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/usage"
+    }
+
     /// Prompts typed but not yet started, per project, so switching views doesn't lose them.
     var promptDrafts: [UUID: String] = [:]
 
@@ -63,6 +100,8 @@ final class AppStore: ObservableObject {
 
     private var tails: [UUID: TailState] = [:]
     private var dirty = false
+    /// Set when loading corrected saved data, so the correction is written back.
+    private var repairedOnLoad = false
     private var timer: Timer?
     private var tickCount = 0
     private var cachedClaudePath: String?
@@ -83,7 +122,7 @@ final class AppStore: ObservableObject {
         load()
         ensureGlobalProject()
         recoverRunningTasks()
-        dirty = false
+        dirty = repairedOnLoad
 
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
@@ -92,6 +131,7 @@ final class AppStore: ObservableObject {
         self.timer = timer
 
         requestNotificationPermission()
+        DispatchQueue.main.async { [weak self] in self?.refreshCredits() }
     }
 
     private static let decoder: JSONDecoder = {
@@ -133,6 +173,7 @@ final class AppStore: ObservableObject {
         }
         projects = decodeAll("projects", as: Project.self)
         tasks = decodeAll("tasks", as: AgentTask.self).sorted { $0.createdAt < $1.createdAt }
+        for index in tasks.indices where tasks[index].repairRunCosts() { repairedOnLoad = true }
         schedules = decodeAll("schedules", as: Schedule.self)
         if let stored = decodeAll("settings", as: AppSettings.self).first { settings = stored }
         if unreadable > 0 {
@@ -257,6 +298,7 @@ final class AppStore: ObservableObject {
             let last = task.runs[task.runs.count - 1]
             tasks[i].runs[task.runs.count - 1].turns = 0
             tasks[i].runs[task.runs.count - 1].costUSD = 0
+            tasks[i].runs[task.runs.count - 1].sessionCost = nil
             events += Self.promptEvents(last.prompt, auto: last.auto, images: last.images)
             transcripts[task.id] = events
             tails[task.id] = TailState(runIndex: task.runs.count - 1)
@@ -612,6 +654,7 @@ final class AppStore: ObservableObject {
         for id in tasks.filter({ $0.status == .running }).map(\.id) { pump(id) }
         startQueued()
         if tickCount % 10 == 0 { checkSchedules() }
+        if tickCount % 600 == 0, tasks.contains(where: { $0.status == .running }) { refreshCredits() }
         if tickCount % 4 == 0 {
             if dirty { saveNow() }
             updateActivity()
@@ -821,8 +864,11 @@ final class AppStore: ObservableObject {
             tail.result = info
             if let sid = info.sessionID { task.sessionID = sid }
             // One run can report several results (work resumed after a background command).
-            // Cost is a running total for the run; turns are counted per result.
-            task.runs[tail.runIndex].costUSD = max(task.runs[tail.runIndex].costUSD, info.costUSD)
+            // Cost is a running total for the whole session, across resumes, so the run is
+            // charged only what it added. Turns are counted per result.
+            let total = max(task.runs[tail.runIndex].sessionCost ?? 0, info.costUSD)
+            task.runs[tail.runIndex].costUSD = task.costAdded(byRun: tail.runIndex, reporting: total)
+            task.runs[tail.runIndex].sessionCost = total
             task.runs[tail.runIndex].turns += info.turns
         }
     }
@@ -928,6 +974,7 @@ final class AppStore: ObservableObject {
         tasks[i] = task
         transcripts[id] = events
         if let notify { self.notify(title: "\(notify): \(task.title)", body: plainSnippet(task.lastMessage), taskID: id) }
+        if task.status != .queued { refreshCredits() }
         startQueued()
     }
 
