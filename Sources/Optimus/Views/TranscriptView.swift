@@ -173,7 +173,7 @@ struct EventRow: View {
             let seconds = Int(info.durationMs / 1000)
             parts.append(seconds >= 60 ? "\(seconds / 60)m \(seconds % 60)s" : "\(seconds)s")
         }
-        if info.costUSD > 0 { parts.append(formatCost(info.costUSD)) }
+        if let cost = info.addedCostUSD, cost > 0 { parts.append(formatCost(cost)) }
         return parts.joined(separator: " · ")
     }
 }

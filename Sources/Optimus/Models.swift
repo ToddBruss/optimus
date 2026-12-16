@@ -305,7 +305,10 @@ enum ToolRule {
 struct ResultInfo {
     var isError: Bool
     var text: String
+    /// The session's running total, across every pass so far.
     var costUSD: Double
+    /// What this result alone cost, when Claude Code reports it.
+    var addedCostUSD: Double?
     var turns: Int
     var durationMs: Double
     var sessionID: String?

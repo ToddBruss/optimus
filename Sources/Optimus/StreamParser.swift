@@ -85,10 +85,13 @@ enum StreamParser {
         case "result":
             let isError = obj["is_error"] as? Bool ?? false
             let text = obj["result"] as? String ?? (obj["subtype"] as? String ?? "")
+            let added = (obj["model_usage_since_last_result"] as? [String: Any])?.values
+                .compactMap { (($0 as? [String: Any])?["costUSD"] as? NSNumber)?.doubleValue }
             return [.result(ResultInfo(
                 isError: isError,
                 text: text,
                 costUSD: (obj["total_cost_usd"] as? NSNumber)?.doubleValue ?? 0,
+                addedCostUSD: added.map { $0.reduce(0, +) },
                 turns: (obj["num_turns"] as? NSNumber)?.intValue ?? 0,
                 durationMs: (obj["duration_ms"] as? NSNumber)?.doubleValue ?? 0,
                 sessionID: obj["session_id"] as? String
