@@ -16,6 +16,19 @@ private struct TailState {
     var stopRequestedAt: Date?
 }
 
+/// A Claude Code process kept open after a pass so the next message skips its start-up.
+private struct LiveProcess {
+    var pid: pid_t
+    /// The write end of its input. Closing it lets the process finish what it is doing and exit.
+    var input: FileHandle
+    /// The settings it was launched with. A message needing different ones starts a new process.
+    var signature: String
+    var logPath: String
+    /// Where the next run's output will begin in the log.
+    var nextOffset: UInt64 = 0
+    var idleSince: Date?
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     static let shared = AppStore()
@@ -111,6 +124,11 @@ final class AppStore: ObservableObject {
     private var dirty = false
     /// Tasks to clear as soon as their running pass has stopped.
     private var clearWhenStopped: Set<UUID> = []
+    /// Processes held open between passes, by task.
+    private var live: [UUID: LiveProcess] = [:]
+    private let inputQueue = DispatchQueue(label: "dev.optimus.task-input")
+    /// How long an idle process is kept before it is let go.
+    private static let idleLimit: TimeInterval = 600
     /// Set when loading corrected saved data, so the correction is written back.
     private var repairedOnLoad = false
     private var timer: Timer?
@@ -312,7 +330,7 @@ final class AppStore: ObservableObject {
             tasks[i].runs[task.runs.count - 1].sessionCost = nil
             if last.clearedOffset == nil { events += Self.promptEvents(last.prompt, auto: last.auto, images: last.images) }
             transcripts[task.id] = events
-            tails[task.id] = TailState(runIndex: task.runs.count - 1)
+            tails[task.id] = TailState(runIndex: task.runs.count - 1, offset: last.logStart ?? 0)
         }
     }
 
@@ -401,7 +419,7 @@ final class AppStore: ObservableObject {
 
     @discardableResult
     func createTask(projectID: UUID, prompt: String, continuous: Bool, maxIterations: Int = 10,
-                    permissionMode: PermissionMode, model: String, title: String? = nil,
+                    permissionMode: PermissionMode, model: String, effort: String? = nil, title: String? = nil,
                     scheduleID: UUID? = nil, budgetUSD: Double? = nil, images: [String] = []) -> UUID {
         let firstLine = prompt.split(whereSeparator: \.isNewline).first.map(String.init) ?? prompt
         var task = AgentTask(projectID: projectID,
@@ -410,6 +428,7 @@ final class AppStore: ObservableObject {
         task.maxIterations = max(1, maxIterations)
         task.permissionMode = permissionMode
         task.model = model
+        task.effort = effort?.isEmpty == false ? effort : nil
         task.scheduleID = scheduleID
         task.budgetUSD = budgetUSD
         task.pendingPrompts = [PendingPrompt(text: prompt, images: images.isEmpty ? nil : images)]
@@ -476,6 +495,7 @@ final class AppStore: ObservableObject {
             // Nothing is running, so the next message starts a new session with no memory of this one.
             tasks[i].sessionID = nil
             tasks[i].activity = ""
+            releaseProcess(id)
         }
         tasks[i].summary = nil
         tasks[i].lastMessage = ""
@@ -491,6 +511,7 @@ final class AppStore: ObservableObject {
             Self.signal(pid, SIGTERM)
             if tails[id]?.ownChild == true { orphans.append(pid) }
         }
+        releaseProcess(id)
         tails[id] = nil
         transcripts[id] = nil
         try? FileManager.default.removeItem(at: logsDir.appendingPathComponent(id.uuidString))
@@ -634,6 +655,12 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// Takes effect from the task's next pass or message.
+    func setEffort(_ effort: String, for id: UUID) {
+        guard let i = index(id) else { return }
+        tasks[i].effort = effort.isEmpty ? nil : effort
+    }
+
     /// Adds permission rules to the task's project and asks Claude to try again.
     func allow(_ rules: [String], andRetry id: UUID) {
         guard let task = task(id), let i = projects.firstIndex(where: { $0.id == task.projectID }) else { return }
@@ -682,7 +709,10 @@ final class AppStore: ObservableObject {
         if run.cleared == true { return }
         if run.clearedOffset == nil { events += promptEvents(run.prompt, auto: run.auto, images: run.images) }
         if var data = try? Data(contentsOf: URL(fileURLWithPath: run.logPath)) {
-            if let skip = run.clearedOffset { data = data.dropFirst(Int(min(skip, UInt64(data.count)))) }
+            let size = UInt64(data.count)
+            let start = min(max(run.logStart ?? 0, run.clearedOffset ?? 0), size)
+            let end = max(start, min(run.logEnd ?? size, size))
+            data = data.subdata(in: Int(start)..<Int(end))
             for line in data.split(separator: 0x0A) {
                 StreamParser.ingest(StreamParser.parse(Data(line)), into: &events)
             }
@@ -703,6 +733,7 @@ final class AppStore: ObservableObject {
         if tickCount % 4 == 0 {
             if dirty { saveNow() }
             updateActivity()
+            checkIdleProcesses()
             if !orphans.isEmpty {
                 var status: Int32 = 0
                 orphans.removeAll { waitpid($0, &status, WNOHANG) != 0 }
@@ -771,20 +802,15 @@ final class AppStore: ObservableObject {
 
         let dir = logsDir.appendingPathComponent(id.uuidString)
         let n = task.runs.count
-        let log = dir.appendingPathComponent("run-\(n).jsonl")
-        let err = dir.appendingPathComponent("run-\(n).err")
-        let promptFile = dir.appendingPathComponent("run-\(n).prompt")
 
         var args = ["-p", "--output-format", "stream-json", "--verbose",
+                    // Structured input, so the process can take further messages after this one.
+                    "--input-format", "stream-json",
                     "--permission-mode", task.permissionMode.rawValue]
-        // Plain text goes in as-is. With images, the prompt is one line of structured input instead.
-        var input = pending.text
-        if let images = pending.images, !images.isEmpty,
-           let line = ImageAttachment.inputLine(text: pending.text, images: images) {
-            input = line
-            args += ["--input-format", "stream-json"]
-        }
         if !task.model.isEmpty { args += ["--model", task.model] }
+        if let effort = task.effort, !effort.isEmpty { args += ["--effort", effort] }
+        // Everything that is fixed for the life of a process, and so decides whether one can be reused.
+        var fixed = [claude, project.path] + args
         if let sid = task.sessionID { args += ["--resume", sid] }
         var extraPrompt: [String] = []
         if task.continuous { extraPrompt.append(Self.continuousSystemPrompt) }
@@ -792,24 +818,65 @@ final class AppStore: ObservableObject {
         if task.sessionID == nil, let history = historyContext(for: task, in: project) { extraPrompt.append(history) }
         if !extraPrompt.isEmpty { args += ["--append-system-prompt", extraPrompt.joined(separator: "\n\n")] }
         if let allowed = project.allowedTools, !allowed.isEmpty { args += ["--allowedTools"] + allowed }
+        fixed += [task.continuous ? "continuous" : "single"] + (project.allowedTools ?? [])
+        let signature = fixed.joined(separator: "\u{1F}")
 
-        let pid: pid_t
-        do {
-            let fm = FileManager.default
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            try input.write(to: promptFile, atomically: true, encoding: .utf8)
-            fm.createFile(atPath: log.path, contents: nil)
-            fm.createFile(atPath: err.path, contents: nil)
-            // Files rather than pipes, and a session of its own, so the run survives Optimus quitting.
-            pid = try Self.spawnDetached(executable: claude, arguments: args,
-                                         environment: Self.childEnvironment(), directory: project.path,
-                                         stdin: promptFile.path, stdout: log.path, stderr: err.path)
-        } catch {
-            return fail("Could not start Claude Code: \(error.localizedDescription)")
+        guard let line = ImageAttachment.inputLine(text: pending.text, images: pending.images ?? []) else {
+            return fail("Could not prepare the message to send.")
         }
+        let message = Data(line.utf8)
 
         let now = Date()
-        var record = RunRecord(prompt: pending.text, auto: pending.auto, logPath: log.path, startedAt: now)
+        var record: RunRecord
+        var startOffset: UInt64 = 0
+        let pid: pid_t
+        var status: Int32 = 0
+        if let process = live[id], process.signature == signature, task.sessionID != nil,
+           waitpid(process.pid, &status, WNOHANG) == 0 {
+            // The process from the last pass is still open: hand it the message directly.
+            pid = process.pid
+            // Start after anything it wrote on its own since the last pass ended.
+            let size = (try? FileManager.default.attributesOfItem(atPath: process.logPath)[.size] as? NSNumber)?.uint64Value
+            startOffset = max(process.nextOffset, size ?? 0)
+            record = RunRecord(prompt: pending.text, auto: pending.auto, logPath: process.logPath, startedAt: now)
+            record.logStart = startOffset
+            if let previous = tasks[i].runs.lastIndex(where: { $0.logPath == process.logPath }) {
+                tasks[i].runs[previous].logEnd = startOffset
+            }
+            live[id]?.idleSince = nil
+            let input = process.input
+            inputQueue.async { try? input.write(contentsOf: message) }
+        } else {
+            releaseProcess(id)
+            let log = dir.appendingPathComponent("run-\(n).jsonl")
+            let err = dir.appendingPathComponent("run-\(n).err")
+            var ends: [Int32] = [0, 0]
+            do {
+                let fm = FileManager.default
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                fm.createFile(atPath: log.path, contents: nil)
+                fm.createFile(atPath: err.path, contents: nil)
+                guard pipe(&ends) == 0 else { throw POSIXError(.EMFILE) }
+                // Output goes to files and the process gets a session of its own, so it survives
+                // Optimus quitting. Its input is a pipe: when Optimus goes, the pipe closes, and
+                // the process finishes the pass it is on and exits.
+                pid = try Self.spawnDetached(executable: claude, arguments: args,
+                                             environment: Self.childEnvironment(), directory: project.path,
+                                             stdin: ends[0], stdout: log.path, stderr: err.path)
+            } catch {
+                if ends[0] > 0 { close(ends[0]); close(ends[1]) }
+                return fail("Could not start Claude Code: \(error.localizedDescription)")
+            }
+            close(ends[0])
+            _ = fcntl(ends[1], F_SETFD, FD_CLOEXEC)
+            // A write to a process that has died should fail quietly, not end Optimus.
+            _ = fcntl(ends[1], F_SETNOSIGPIPE, 1)
+            let input = FileHandle(fileDescriptor: ends[1], closeOnDealloc: true)
+            live[id] = LiveProcess(pid: pid, input: input, signature: signature, logPath: log.path)
+            inputQueue.async { try? input.write(contentsOf: message) }
+            record = RunRecord(prompt: pending.text, auto: pending.auto, logPath: log.path, startedAt: now)
+        }
+
         if task.sessionID == nil { record.newSession = true }
         record.images = pending.images
         tasks[i].runs.append(record)
@@ -819,10 +886,31 @@ final class AppStore: ObservableObject {
         tasks[i].startedAt = now
         tasks[i].finishedAt = nil
         tasks[i].updatedAt = now
-        tasks[i].activity = "Starting…"
+        tasks[i].activity = startOffset > 0 ? "Working…" : "Starting…"
         transcripts[id, default: []] += Self.promptEvents(pending.text, auto: pending.auto, images: pending.images)
-        tails[id] = TailState(runIndex: n, ownChild: true)
+        tails[id] = TailState(runIndex: n, offset: startOffset, ownChild: true)
         return true
+    }
+
+    /// Lets go of a task's open process, if it has one. With its input closed it finishes
+    /// whatever it is doing and exits.
+    private func releaseProcess(_ id: UUID) {
+        guard let process = live.removeValue(forKey: id) else { return }
+        let input = process.input
+        inputQueue.async { try? input.close() }
+        orphans.append(process.pid)
+    }
+
+    /// Lets go of processes that have sat idle too long, and forgets ones that have exited.
+    private func checkIdleProcesses() {
+        let now = Date()
+        for (id, process) in live {
+            guard let since = process.idleSince else { continue }
+            var status: Int32 = 0
+            if now.timeIntervalSince(since) > Self.idleLimit || waitpid(process.pid, &status, WNOHANG) != 0 {
+                releaseProcess(id)
+            }
+        }
     }
 
     /// Reads whatever the run has written since the last tick and notices when it has exited.
@@ -832,7 +920,13 @@ final class AppStore: ObservableObject {
             tails[id] = nil
             return
         }
-        if drain(id) { return }
+        let fresh = drain(id)
+        // A process that stays open doesn't exit when a pass ends; its result line is the signal.
+        if live[id] != nil, tails[id]?.result != nil {
+            finalize(id)
+            return
+        }
+        if fresh { return }
 
         let pid = tasks[i].pid
         if isAlive(tail: tail, pid: pid) {
@@ -952,6 +1046,13 @@ final class AppStore: ObservableObject {
         tails[id] = nil
         let now = Date()
         var task = tasks[i]
+        if let result = tail.result, !result.isError, !tail.stopRequested, live[id] != nil {
+            // The process stays open for the next message; note where its output has got to.
+            live[id]?.idleSince = now
+            live[id]?.nextOffset = tail.offset - UInt64(tail.buffer.count)
+        } else {
+            releaseProcess(id)
+        }
         task.pid = nil
         task.activity = ""
         task.updatedAt = now
@@ -1065,6 +1166,7 @@ final class AppStore: ObservableObject {
         let stamp = Date().formatted(date: .abbreviated, time: .shortened)
         return createTask(projectID: project.id, prompt: schedule.prompt, continuous: schedule.continuous,
                           permissionMode: project.defaultPermissionMode, model: project.defaultModel,
+                          effort: project.defaultEffort,
                           title: "\(schedule.name) · \(stamp)", scheduleID: schedule.id)
     }
 
@@ -1119,12 +1221,12 @@ final class AppStore: ObservableObject {
     /// Starts a process in a new session, detached from Optimus. macOS ends an app's remaining
     /// process group when the app quits; a task in its own session is left alone.
     private static func spawnDetached(executable: String, arguments: [String], environment: [String: String],
-                                      directory: String, stdin: String, stdout: String,
+                                      directory: String, stdin: Int32, stdout: String,
                                       stderr: String) throws -> pid_t {
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
         defer { posix_spawn_file_actions_destroy(&actions) }
-        posix_spawn_file_actions_addopen(&actions, 0, stdin, O_RDONLY, 0)
+        posix_spawn_file_actions_adddup2(&actions, stdin, 0)
         posix_spawn_file_actions_addopen(&actions, 1, stdout, O_WRONLY | O_CREAT | O_APPEND, 0o644)
         posix_spawn_file_actions_addopen(&actions, 2, stderr, O_WRONLY | O_CREAT | O_APPEND, 0o644)
         posix_spawn_file_actions_addchdir_np(&actions, directory)

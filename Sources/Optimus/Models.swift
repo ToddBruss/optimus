@@ -11,6 +11,8 @@ struct Project: Identifiable, Codable, Hashable {
     var isGlobal = false
     var defaultPermissionMode: PermissionMode = .acceptEdits
     var defaultModel = ""
+    /// Reasoning effort for new tasks; nil leaves it to Claude Code.
+    var defaultEffort: String?
     /// Permission rules passed to every task here, e.g. "mcp__linear" or "mcp__linear__list_issues".
     /// Optional so state saved by earlier versions still loads.
     var allowedTools: [String]?
@@ -126,6 +128,10 @@ struct RunRecord: Codable, Hashable {
     var cleared: Bool?
     /// Cleared while it was running: log bytes before this point stay out of the history.
     var clearedOffset: UInt64?
+    /// Where this run's output starts and ends in its log, when one process wrote several
+    /// runs to the same file. Nil means the start of the file, and its end.
+    var logStart: UInt64?
+    var logEnd: UInt64?
     var turns: Int = 0
     var errorNote: String?
     var images: [String]?
@@ -163,6 +169,8 @@ struct AgentTask: Identifiable, Codable {
     var retries: Int?
     /// When set, the task waits until this time before its next pass.
     var retryAt: Date?
+    /// Reasoning effort (low … max); nil leaves it to Claude Code.
+    var effort: String?
 
     var createdAt = Date()
     var updatedAt = Date()
@@ -356,4 +364,12 @@ func formatInterval(minutes: Int) -> String {
 
 func shellQuote(_ s: String) -> String {
     "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
+/// The reasoning effort levels Claude Code accepts. Lower is quicker and cheaper.
+enum Effort {
+    static let choices: [(id: String, label: String)] = [
+        ("", "Default"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max"),
+    ]
+    static func label(_ id: String?) -> String { choices.first { $0.id == (id ?? "") }?.label ?? (id ?? "Default") }
 }

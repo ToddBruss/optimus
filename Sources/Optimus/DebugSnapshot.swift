@@ -6,6 +6,24 @@ import AppKit
 @MainActor
 enum DebugSnapshot {
     static func runIfRequested() {
+        // OPTIMUS_TEST_TASK=<folder>|<model>|<prompt>|<follow-up>|…: runs a task in that folder,
+        // sending each follow-up once the one before it has finished.
+        if let spec = ProcessInfo.processInfo.environment["OPTIMUS_TEST_TASK"] {
+            let parts = spec.components(separatedBy: "|")
+            if parts.count >= 3 {
+                let store = AppStore.shared
+                let project = store.addProject(at: URL(fileURLWithPath: parts[0]))
+                let id = store.createTask(projectID: project, prompt: parts[2], continuous: false,
+                                          permissionMode: .bypassPermissions, model: parts[1], effort: "low")
+                var rest = Array(parts.dropFirst(3))
+                Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { timer in
+                    MainActor.assumeIsolated {
+                        guard let task = store.task(id), !task.status.isActive else { return }
+                        if rest.isEmpty { timer.invalidate() } else { store.send(rest.removeFirst(), to: id) }
+                    }
+                }
+            }
+        }
         // OPTIMUS_TEST_CLEAR=<task id>,<task id>: clears those tasks' histories, as `/clear` does.
         if let ids = ProcessInfo.processInfo.environment["OPTIMUS_TEST_CLEAR"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {

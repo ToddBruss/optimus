@@ -152,6 +152,7 @@ struct NewTaskView: View {
     @State private var budgetText = ""
     @State private var mode: PermissionMode = .acceptEdits
     @State private var model = ""
+    @State private var effort = ""
     @State private var shortcuts: [LibraryItem] = []
     @State private var recall = PromptRecall()
     @State private var images: [String] = []
@@ -281,6 +282,12 @@ struct NewTaskView: View {
                         Picker("Model", selection: $model) {
                             ForEach(modelChoices, id: \.id) { Text($0.label).tag($0.id) }
                         }
+                        Picker("Effort", selection: $effort) {
+                            ForEach(Effort.choices, id: \.id) { Text($0.label).tag($0.id) }
+                        }
+                        Text("How hard Claude thinks before answering. Lower is quicker and cheaper; use it for small chores.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Divider()
                         ToolAccessSection(projectID: project.id)
                     }
@@ -294,6 +301,7 @@ struct NewTaskView: View {
         .onAppear {
             mode = project.defaultPermissionMode
             model = project.defaultModel
+            effort = project.defaultEffort ?? ""
             prompt = store.promptDrafts[project.id] ?? ""
             focused = true
             loadShortcuts()
@@ -325,10 +333,11 @@ struct NewTaskView: View {
         if let i = store.projects.firstIndex(where: { $0.id == project.id }) {
             store.projects[i].defaultPermissionMode = mode
             store.projects[i].defaultModel = model
+            store.projects[i].defaultEffort = effort.isEmpty ? nil : effort
         }
         let budget = Double(budgetText.replacingOccurrences(of: "$", with: "").trimmingCharacters(in: .whitespaces))
         let id = store.createTask(projectID: project.id, prompt: text, continuous: continuous,
-                                  maxIterations: maxIterations, permissionMode: mode, model: model,
+                                  maxIterations: maxIterations, permissionMode: mode, model: model, effort: effort,
                                   budgetUSD: continuous ? budget.flatMap { $0 > 0 ? $0 : nil } : nil,
                                   images: images)
         prompt = ""
@@ -592,6 +601,21 @@ struct TaskDetailView: View {
                     .controlSize(.small)
                     .fixedSize()
                     .help("Permission mode. A change applies from the next pass or message.")
+                    Menu {
+                        Picker("Effort", selection: Binding(
+                            get: { task.effort ?? "" },
+                            set: { store.setEffort($0, for: task.id) }
+                        )) {
+                            ForEach(Effort.choices, id: \.id) { Text($0.label).tag($0.id) }
+                        }
+                        .pickerStyle(.inline)
+                    } label: {
+                        Label(task.effort == nil ? "Effort" : Effort.label(task.effort), systemImage: "gauge.with.dots.needle.33percent")
+                    }
+                    .menuStyle(.button)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Reasoning effort. Lower is quicker and cheaper. A change applies from the next pass or message.")
                     if !task.model.isEmpty { Text(task.model.capitalized) }
                     if task.turns > 0 { Text(task.turns == 1 ? "1 turn" : "\(task.turns) turns") }
                     if task.costUSD > 0 {
