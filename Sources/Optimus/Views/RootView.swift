@@ -123,6 +123,7 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .labelStyle(SidebarLabelStyle())
         .safeAreaInset(edge: .bottom, spacing: 0) { footer }
         .confirmationDialog(
             "Remove “\(pendingRemoval?.name ?? "")” from Optimus?",
@@ -199,6 +200,31 @@ private struct DropHighlight: ViewModifier {
                 .fill(Color.accentColor.opacity(active ? 0.35 : 0))
                 .padding(.horizontal, -6)
                 .padding(.vertical, -5)
+        }
+    }
+}
+
+/// A sidebar row's icon and name. Every icon is centred in a column of one width, so the names
+/// line up and a wide symbol, like the one for Subagents, never runs into its name.
+struct SidebarLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Row(configuration: configuration)
+    }
+
+    private struct Row: View {
+        let configuration: Configuration
+        /// Increased on the selected row of the window in use, where the highlight is the accent colour.
+        @Environment(\.backgroundProminence) private var prominence
+
+        var body: some View {
+            HStack(spacing: 8) {
+                configuration.icon
+                    .imageScale(.large)
+                    .foregroundStyle(prominence == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(.tint))
+                    // The height is fixed too, so a tall symbol doesn't make its row taller than the rest.
+                    .frame(width: 28, height: 16)
+                configuration.title
+            }
         }
     }
 }
