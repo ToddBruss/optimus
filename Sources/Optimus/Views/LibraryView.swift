@@ -152,6 +152,7 @@ struct NewLibraryItemSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 TextField("Name", text: $name, prompt: Text("review-pr"))
                     .textFieldStyle(.roundedBorder)
+                    .font(.input)
                 if !name.isEmpty && cleanName != name {
                     Text("Will be saved as \(cleanName)").font(.caption).foregroundStyle(.secondary)
                 }
@@ -160,7 +161,7 @@ struct NewLibraryItemSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("What should it do?").font(.callout)
                 TextEditor(text: $description)
-                    .font(.body)
+                    .font(.input)
                     .frame(height: 110)
                     .scrollContentBackground(.hidden)
                     .padding(6)

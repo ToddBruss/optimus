@@ -145,7 +145,12 @@ struct ScheduleEditor: View {
             Text(isNew ? "New Schedule" : "Edit Schedule").font(.title3.weight(.semibold))
 
             Form {
-                TextField("Name", text: $schedule.name, prompt: Text("Nightly dependency check"))
+                // The label keeps the form's size; only what is typed is larger.
+                LabeledContent("Name") {
+                    TextField("Name", text: $schedule.name, prompt: Text("Nightly dependency check"))
+                        .labelsHidden()
+                        .font(.input)
+                }
                 Picker("Project", selection: $schedule.projectID) {
                     ForEach(store.sortedProjects) { Text($0.name).tag($0.id) }
                 }
@@ -194,7 +199,11 @@ struct ScheduleEditor: View {
                 Toggle("Keep going until it's done", isOn: $schedule.continuous)
                 if schedule.continuous {
                     Stepper("Stop after \(passes) passes", value: $passes, in: 2...500)
-                    TextField("Spend limit (USD)", text: $budgetText, prompt: Text("none"))
+                    LabeledContent("Spend limit (USD)") {
+                        TextField("Spend limit (USD)", text: $budgetText, prompt: Text("none"))
+                            .labelsHidden()
+                            .font(.input)
+                    }
                 }
                 if inRepository {
                     Toggle("Work in a copy of the project", isOn: $isolate)
@@ -212,7 +221,7 @@ struct ScheduleEditor: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Prompt").font(.callout)
                 TextEditor(text: $schedule.prompt)
-                    .font(.body)
+                    .font(.input)
                     .frame(height: 120)
                     .scrollContentBackground(.hidden)
                     .padding(6)

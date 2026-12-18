@@ -183,7 +183,11 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("Claude Code") {
-                TextField("Path to claude", text: $store.settings.claudePath, prompt: Text("Find automatically"))
+                LabeledContent("Path to claude") {
+                    TextField("Path to claude", text: $store.settings.claudePath, prompt: Text("Find automatically"))
+                        .labelsHidden()
+                        .font(.input)
+                }
                 Label(found ?? "Claude Code was not found. Install it, or enter the full path to claude above.",
                       systemImage: found == nil ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .font(.caption)
@@ -318,6 +322,11 @@ private struct WindowFrameMemory: NSViewRepresentable {
             UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: key)
         }
     }
+}
+
+extension Font {
+    /// Text being typed: a step above body, so it reads easily while writing.
+    static let input = Font.title3
 }
 
 extension View {

@@ -11,7 +11,7 @@ struct CodeEditor: NSViewRepresentable {
         let scroll = NSTextView.scrollableTextView()
         guard let view = scroll.documentView as? NSTextView else { return scroll }
         view.delegate = context.coordinator
-        view.font = .monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        view.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
         view.isRichText = false
         view.allowsUndo = true
         view.isAutomaticQuoteSubstitutionEnabled = false

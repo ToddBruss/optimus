@@ -279,7 +279,7 @@ struct NewTaskView: View {
                 }
 
                 TextEditor(text: $prompt)
-                    .font(.body)
+                    .font(.input)
                     .focused($focused)
                     .onKeyPress(.upArrow) {
                         recall.step(older: true, text: &prompt,
@@ -297,6 +297,7 @@ struct NewTaskView: View {
                     .overlay(alignment: .topLeading) {
                         if prompt.isEmpty {
                             Text("Describe what you want done…")
+                                .font(.input)
                                 .foregroundStyle(.tertiary)
                                 .padding(.horizontal, 13)
                                 .padding(.vertical, 8)
@@ -358,7 +359,8 @@ struct NewTaskView: View {
                                     Text("Spend limit")
                                     TextField("none", text: $budgetText)
                                         .textFieldStyle(.roundedBorder)
-                                        .frame(width: 80)
+                                        .font(.input)
+                                        .frame(width: 90)
                                     Text("USD").foregroundStyle(.secondary)
                                 }
                                 Text("If a pass fails, Optimus waits and resumes the same session, up to three times.")
@@ -977,7 +979,8 @@ struct TaskDetailView: View {
                     Text("Spend limit")
                     TextField("none", text: $budgetText)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 80)
+                        .font(.input)
+                        .frame(width: 90)
                         .onChange(of: budgetText) { store.setContinuous(true, passes: passes, budget: budget, for: task.id) }
                     Text("USD").foregroundStyle(.secondary)
                 }
@@ -1077,8 +1080,9 @@ struct TaskDetailView: View {
             TextField(task.status == .running ? "Queue a message for when this pass ends…" : "Send a follow-up…",
                       text: $reply, axis: .vertical)
                 .textFieldStyle(.plain)
+                .font(.input)
                 .focused($replyFocused)
-                .lineLimit(1...6)
+                .lineLimit(2...6)
                 .padding(8)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12)))
