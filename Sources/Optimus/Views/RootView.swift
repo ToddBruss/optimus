@@ -3,14 +3,22 @@ import SwiftUI
 
 struct RootView: View {
     @EnvironmentObject var store: AppStore
+    @FocusState private var searching: Bool
+
+    private var query: String { store.searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         NavigationSplitView {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
         } detail: {
-            detail
+            if query.isEmpty { detail } else { SearchView(query: query) }
         }
+        .searchable(text: $store.searchText, placement: .sidebar, prompt: "Search tasks")
+        .searchFocused($searching)
+        .onReceive(store.focusSearch) { searching = true }
+        // Choosing something in the sidebar ends the search.
+        .onChange(of: store.selection) { store.searchText = "" }
         .alert("Optimus", isPresented: Binding(
             get: { store.alert != nil },
             set: { if !$0 { store.alert = nil } }
@@ -38,6 +46,8 @@ struct RootView: View {
             SchedulesView()
         case .usage:
             UsageView()
+        case .archive:
+            ArchiveView()
         case .activity, .none:
             ActivityView()
         }
@@ -50,6 +60,8 @@ struct SidebarView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.openWindow) private var openWindow
     @State private var pendingRemoval: Project?
+    /// The row a dragged task is being held over.
+    @State private var dropTarget: SidebarItem?
 
     var body: some View {
         List(selection: $store.selection) {
@@ -59,14 +71,30 @@ struct SidebarView: View {
                     .tag(SidebarItem.activity)
                 Label("Usage", systemImage: "chart.bar")
                     .tag(SidebarItem.usage)
+                // A task dragged here from a task list is put away, under a folder for its project.
+                Label("Archive", systemImage: "archivebox")
+                    .badge(store.archivedCount)
+                    .tag(SidebarItem.archive)
+                    .dropDestination(for: TaskDrag.self) { dragged, _ in
+                        dragged.map { store.archive($0.id) }.contains(true)
+                    } isTargeted: { mark(.archive, $0) }
+                    .modifier(DropHighlight(active: dropTarget == .archive))
+                    .help("Drag a task here to archive it")
             }
 
             Section("Projects") {
                 ForEach(store.sortedProjects) { project in
                     ProjectRow(project: project)
                         .tag(SidebarItem.project(project.id))
+                        // An archived task dragged back onto its own project is listed there again.
+                        .dropDestination(for: TaskDrag.self) { dragged, _ in
+                            dragged.map { store.restore($0.id, to: project.id) }.contains(true)
+                        } isTargeted: { mark(.project(project.id), $0) }
+                        .modifier(DropHighlight(active: dropTarget == .project(project.id)))
                         .contextMenu {
                             Button("Show in Finder") { NSWorkspace.shared.open(project.url) }
+                            Button("Archive Finished Tasks") { store.archiveFinished(in: project.id) }
+                                .disabled(!store.tasks.contains { $0.projectID == project.id && $0.status == .completed && !$0.isArchived })
                             if !project.isGlobal {
                                 Divider()
                                 Button("Remove from Optimus…", role: .destructive) { pendingRemoval = project }
@@ -105,8 +133,12 @@ struct SidebarView: View {
                 pendingRemoval = nil
             }
         } message: {
-            Text("Its tasks and schedules are removed from Optimus and any running task is stopped. The folder itself is not touched.")
+            Text("Its tasks and schedules are removed from Optimus and any running task is stopped. The folder itself is not touched. Tasks that worked in a copy of their own lose that copy, with anything not yet applied to the project.")
         }
+    }
+
+    private func mark(_ item: SidebarItem, _ over: Bool) {
+        if over { dropTarget = item } else if dropTarget == item { dropTarget = nil }
     }
 
     private var footer: some View {
@@ -156,12 +188,27 @@ struct SidebarView: View {
     }
 }
 
+/// Marks a sidebar row while a dragged task is held over it, the way Finder marks a folder.
+private struct DropHighlight: ViewModifier {
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        content.background {
+            // Reaches past the row's content to where its selection highlight would be drawn.
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.accentColor.opacity(active ? 0.35 : 0))
+                .padding(.horizontal, -6)
+                .padding(.vertical, -5)
+        }
+    }
+}
+
 struct ProjectRow: View {
     @EnvironmentObject var store: AppStore
     let project: Project
 
     var body: some View {
-        let tasks = store.tasks.filter { $0.projectID == project.id }
+        let tasks = store.tasks.filter { $0.projectID == project.id && !$0.isArchived }
         let running = tasks.filter { $0.status == .running }.count
         let unread = tasks.filter(\.unread).count
 

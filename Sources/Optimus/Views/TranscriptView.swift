@@ -49,7 +49,9 @@ struct TranscriptView: View {
                 if followsEnd { scrollToEnd(proxy) }
             }
             .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 120
+                // Before the view has been given its size there is no "scrolled up" to speak of.
+                geometry.containerSize.height <= 0
+                    || geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 120
             } action: { _, atEnd in
                 followsEnd = atEnd
             }
@@ -181,9 +183,24 @@ struct EventRow: View {
     }
 }
 
+/// Reads back the whole of a tool result that is shown cut short. Set by whatever shows a task.
+private struct FullToolResultKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (String) async -> String?)? = nil
+}
+
+extension EnvironmentValues {
+    var fullToolResult: (@MainActor (String) async -> String?)? {
+        get { self[FullToolResultKey.self] }
+        set { self[FullToolResultKey.self] = newValue }
+    }
+}
+
 struct ToolRow: View {
     let call: ToolCall
-    @State private var expanded = false
+    // Development aid: OPTIMUS_SNAPSHOT_OPEN starts every call opened out, for a picture.
+    @State private var expanded = ProcessInfo.processInfo.environment["OPTIMUS_SNAPSHOT_OPEN"] != nil
+    @Environment(\.fullToolResult) private var readFullResult
+    @State private var fullResult: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -202,6 +219,12 @@ struct ToolRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
+                    if !call.steps.isEmpty {
+                        Text(call.steps.count == 1 ? "1 step" : "\(call.steps.count) steps")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .help("What the subagent said and did. Click to show it.")
+                    }
                     if call.isError {
                         Text("error").font(.caption).foregroundStyle(.red)
                     }
@@ -218,13 +241,64 @@ struct ToolRow: View {
 
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
-                    if !call.input.isEmpty { block("Input", call.input, mode: .code) }
+                    if let edits = call.edits, !edits.isEmpty {
+                        // What changed reads better as a change than as the tool's raw input.
+                        ForEach(Array(edits.enumerated()), id: \.offset) { index, edit in
+                            if edit.old.isEmpty {
+                                block("Contents", edit.new, mode: CodeHighlighter.mode(forPath: call.summary))
+                            } else {
+                                diff(edits.count > 1 ? "Change \(index + 1) of \(edits.count)" : "Change", edit)
+                            }
+                        }
+                    } else if !call.input.isEmpty {
+                        block("Input", call.input, mode: .code)
+                    }
+                    if !call.steps.isEmpty {
+                        // The subagent's own work, set in from the task's with a rule down the side.
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("SUBAGENT")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(call.steps) { EventRow(event: $0) }
+                            }
+                            .padding(.leading, 10)
+                            .overlay(alignment: .leading) {
+                                Rectangle().fill(Color.primary.opacity(0.15)).frame(width: 2)
+                            }
+                        }
+                    }
                     if let result = call.result, !result.isEmpty { block("Result", result, mode: resultMode) }
+                    if call.resultTruncated, let readFullResult {
+                        Button("Show the Whole Result") {
+                            Task { fullResult = await readFullResult(call.toolUseID) ?? "The rest of this result is no longer in the task's log." }
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
                 }
                 .padding([.horizontal, .bottom], 10)
             }
         }
         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+        .sheet(isPresented: Binding(get: { fullResult != nil }, set: { if !$0 { fullResult = nil } })) {
+            FullResultSheet(title: "\(call.name) result", text: fullResult ?? "")
+        }
+    }
+
+    private func diff(_ title: String, _ edit: FileEdit) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title.uppercased())
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tertiary)
+            ScrollView {
+                Text(DiffText.attributed(DiffText.lines(old: edit.old, new: edit.new)))
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 220)
+        }
     }
 
     /// File contents get full colouring; command output and messages only the light touch.
@@ -259,5 +333,37 @@ struct ToolRow: View {
         case "Skill": return "wand.and.stars"
         default: return "wrench.and.screwdriver"
         }
+    }
+}
+
+/// A long tool result in full, in a window of its own to scroll, search and copy from.
+private struct FullResultSheet: View {
+    let title: String
+    let text: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(title).font(.headline)
+                Text("\(text.count.formatted()) characters").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Copy") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+            // A text view copes with output far longer than a label would.
+            TextEditor(text: .constant(text))
+                .font(.system(.callout, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .padding(6)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.primary.opacity(0.15)))
+        }
+        .padding(16)
+        .frame(minWidth: 620, idealWidth: 760, minHeight: 420, idealHeight: 560)
     }
 }

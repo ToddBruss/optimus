@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 /// Development aid: when OPTIMUS_SNAPSHOT=<path prefix> is set, the app writes PNGs of its own
 /// windows shortly after launch (first the Activity page, then the newest task) so the interface
@@ -165,6 +166,16 @@ enum DebugSnapshot {
                 }
             }
         }
+        // OPTIMUS_TEST_ARCHIVE=<file>: with a few made-up finished tasks, drags one from a project's
+        // list onto Archive in the sidebar and back onto its project, by handing the sidebar's drop
+        // targets the same drag messages AppKit would, and writes what each answered and what the
+        // store did. No pointer is moved. OPTIMUS_TEST_ARCHIVE_PNG=<path prefix> adds pictures.
+        // Use it with OPTIMUS_HOME, so the made-up tasks stay out of real data, and run it from an
+        // app bundle (the binary with Support/Info.plist beside it): the bare binary has no
+        // declaration of the task type, and a drop there is taken but arrives empty.
+        if let out = ProcessInfo.processInfo.environment["OPTIMUS_TEST_ARCHIVE"] {
+            ArchiveDragTest.run(writingTo: out)
+        }
         guard let prefix = ProcessInfo.processInfo.environment["OPTIMUS_SNAPSHOT"], !prefix.isEmpty else { return }
         let store = AppStore.shared
         let steps: [(String, () -> Void)] = [
@@ -174,6 +185,7 @@ enum DebugSnapshot {
             ("skills", { store.selection = .library(.skill) }),
             ("config", { store.selection = .config }),
             ("schedules", { store.selection = .schedules }),
+            ("archive", { store.selection = .archive }),
             ("usage", { store.selection = .usage }),
         ]
         // The Usage page fills in asynchronously; take one more picture once it has had time to.
@@ -188,7 +200,7 @@ enum DebugSnapshot {
         }
     }
 
-    private static func capture(prefix: String, name: String) {
+    static func capture(prefix: String, name: String) {
         for window in NSApp.windows where window.isVisible {
             guard let view = window.contentView?.superview ?? window.contentView,
                   let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
@@ -196,6 +208,252 @@ enum DebugSnapshot {
             let title = window.title.isEmpty ? "untitled" : window.title.replacingOccurrences(of: " ", with: "-")
             try? rep.representation(using: .png, properties: [:])?
                 .write(to: URL(fileURLWithPath: "\(prefix)-\(name)-\(title).png"))
+        }
+    }
+}
+
+/// A drag as its destination sees it, for `ArchiveDragTest`.
+@MainActor
+private final class StagedDrag: NSObject, @preconcurrency NSDraggingInfo {
+    let pasteboard: NSPasteboard
+    var location: NSPoint
+    weak var window: NSWindow?
+
+    /// Each staged drag is a session of its own, as each real one is.
+    static var sessions = 100
+    let sequence: Int
+
+    init(pasteboard: NSPasteboard, location: NSPoint, window: NSWindow) {
+        Self.sessions += 1
+        sequence = Self.sessions
+        self.pasteboard = pasteboard
+        self.location = location
+        self.window = window
+    }
+
+    static var asked: [String] = []
+    private func note(_ what: String) { if Self.asked.last != what { Self.asked.append(what) } }
+
+    var draggingDestinationWindow: NSWindow? { note("window"); return window }
+    var draggingSourceOperationMask: NSDragOperation { note("mask"); return [.copy, .move, .generic] }
+    var draggingLocation: NSPoint { note("location"); return location }
+    var draggedImageLocation: NSPoint { note("imageLocation"); return location }
+    var draggedImage: NSImage? { note("image"); return nil }
+    var draggingPasteboard: NSPasteboard { note("pasteboard"); return pasteboard }
+    var draggingSource: Any? { note("source"); return ArchiveDragTest.sourceTable }
+    var draggingSequenceNumber: Int { note("sequence"); return sequence }
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+    func enumerateDraggingItems(options enumOpts: NSDraggingItemEnumerationOptions = [], for view: NSView?,
+                                classes classArray: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:],
+                                using block: @escaping (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {
+        note("enumerate \(classArray)")
+        var stop = ObjCBool(false)
+        for (index, item) in (pasteboard.pasteboardItems ?? []).enumerated() where !stop.boolValue {
+            block(NSDraggingItem(pasteboardWriter: item), index, &stop)
+        }
+    }
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    func resetSpringLoading() {}
+
+    /// What the destination last answered. A view that doesn't answer `draggingUpdated` itself
+    /// has AppKit repeat this, which it reads from the drag.
+    var lastAnswer: NSDragOperation = []
+    @objc(_lastDragDestinationOperation) func lastDragDestinationOperation() -> UInt { lastAnswer.rawValue }
+}
+
+@MainActor
+private enum ArchiveDragTest {
+    static var log: [String] = []
+    static var sourceTable: NSTableView?
+    static let taskType = NSPasteboard.PasteboardType(UTType.optimusTask.identifier)
+
+    static func after(_ seconds: Double, _ work: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { MainActor.assumeIsolated(work) }
+    }
+
+    static func window() -> NSWindow? {
+        NSApp.windows.first { $0.title != "Optimus Status" && $0.canBecomeMain && $0.isVisible }
+    }
+
+    static func tables() -> [NSTableView] {
+        func find(_ view: NSView) -> [NSTableView] {
+            (view as? NSTableView).map { [$0] } ?? view.subviews.flatMap(find)
+        }
+        return window()?.contentView.map(find) ?? []
+    }
+
+    /// The first table with a row that can be dragged as a task, and that row's pasteboard content.
+    static func pickUp(row wanted: Int) -> NSPasteboard? {
+        for table in tables() {
+            let source = table.dataSource
+            for row in 0..<table.numberOfRows {
+                let writer: NSPasteboardWriting?
+                if let outline = table as? NSOutlineView, let item = outline.item(atRow: row) {
+                    writer = outline.dataSource?.outlineView?(outline, pasteboardWriterForItem: item)
+                } else {
+                    writer = source?.tableView?(table, pasteboardWriterForRow: row)
+                }
+                guard let writer else { continue }
+                // The drag pasteboard itself, as a real drag would use; nothing else is on it
+                // unless something is being dragged at this very moment.
+                let pasteboard = NSPasteboard(name: .drag)
+                pasteboard.clearContents()
+                pasteboard.writeObjects([writer])
+                let types = pasteboard.types ?? []
+                log.append("  \(type(of: table)) row \(row) can be dragged, carrying \(types.map(\.rawValue))")
+                if types.contains(taskType), row == wanted {
+                    let data = pasteboard.data(forType: taskType)
+                    log.append("  it holds \(data.map { String(decoding: $0, as: UTF8.self) } ?? "no data")")
+                    sourceTable = table
+                    return pasteboard
+                }
+            }
+        }
+        return nil
+    }
+
+    /// The views SwiftUI puts inside the sidebar rows that take a drop, top row first. AppKit hands
+    /// a drag to the deepest view registered for its type, which is one of these.
+    static func dropTargets() -> [NSView] {
+        func find(_ view: NSView) -> [NSView] {
+            let here = String(describing: type(of: view)).contains("DraggingDestination")
+                && !view.registeredDraggedTypes.isEmpty ? [view] : []
+            return here + view.subviews.flatMap(find)
+        }
+        let sidebarWidth = tables().map { $0.convert($0.bounds, to: nil) }.filter { $0.minX == 0 }.map(\.width).first ?? 250
+        return (window()?.contentView?.superview.map(find) ?? [])
+            .filter { $0.convert($0.bounds, to: nil).maxX <= sidebarWidth }
+            .sorted { $0.convert($0.bounds, to: nil).minY > $1.convert($1.bounds, to: nil).minY }
+    }
+
+    static func name(_ operation: NSDragOperation) -> String {
+        if operation.isEmpty { return "refused" }
+        var names: [String] = []
+        if operation.contains(.copy) { names.append("copy") }
+        if operation.contains(.move) { names.append("move") }
+        if operation.contains(.generic) { names.append("generic") }
+        if operation.contains(.link) { names.append("link") }
+        return names.isEmpty ? "accepted (\(operation.rawValue))" : "accepted (\(names.joined(separator: "+")))"
+    }
+
+    /// Offers the drag to each sidebar drop target in turn, and drops it on the one named.
+    /// Targets, top to bottom: Archive, then the projects in the sidebar's order.
+    static func offer(_ pasteboard: NSPasteboard, dropOn wanted: Int) {
+        guard let window = window() else { return }
+        let targets = dropTargets()
+        let conforms = UTType.optimusTask.conforms(to: .data)
+        log.append("  \(targets.count) drop targets in the sidebar; the task type \(conforms ? "conforms" : "DOES NOT conform") to public.data, which they are registered for")
+        for (index, target) in targets.enumerated() {
+            let rect = target.convert(target.bounds, to: nil)
+            // Left, middle and right of the row: a drop should be taken anywhere along it.
+            var answers: [String] = []
+            for x in [rect.minX + 4, rect.midX, rect.maxX - 4] {
+                let drag = StagedDrag(pasteboard: pasteboard, location: NSPoint(x: x, y: rect.midY), window: window)
+                drag.lastAnswer = target.draggingEntered(drag)
+                answers.append(name(target.draggingUpdated(drag)))
+                target.draggingExited(drag)
+            }
+            log.append("  target \(index) at y=\(Int(rect.minY)), \(Int(rect.width)) wide: left \(answers[0]), middle \(answers[1]), right \(answers[2])")
+            if index == wanted {
+                let drag = StagedDrag(pasteboard: pasteboard, location: NSPoint(x: rect.midX, y: rect.midY), window: window)
+                drag.lastAnswer = target.draggingEntered(drag)
+                drag.lastAnswer = target.draggingUpdated(drag)
+                let ready = target.prepareForDragOperation(drag)
+                let done = ready && target.performDragOperation(drag)
+                target.concludeDragOperation(drag)
+                log.append("  dropped on target \(index): prepare=\(ready) perform=\(done)")
+            }
+        }
+        log.append("  the drag was asked for \(Set(StagedDrag.asked).sorted())")
+        StagedDrag.asked = []
+    }
+
+    static func state(_ label: String) {
+        let store = AppStore.shared
+        let folders = store.archiveFolders.map { "\($0.project.name): \($0.tasks.map(\.title))" }
+        let lists = store.sortedProjects.map { "\($0.name): \(store.tasks(for: $0.id).map(\.title))" }
+        log.append("\(label): archive=\(folders) projects=\(lists) selection=\(String(describing: store.selection)) alert=\(store.alert ?? "none")")
+    }
+
+    static func run(writingTo out: String) {
+        let store = AppStore.shared
+        let prefix = ProcessInfo.processInfo.environment["OPTIMUS_TEST_ARCHIVE_PNG"]
+        var alpha = UUID(), beta = UUID()
+        var first = UUID()
+        after(2) {
+            let home = AppStore.supportFolder
+            for folder in ["Alpha", "Beta"] {
+                try? FileManager.default.createDirectory(at: home.appendingPathComponent(folder), withIntermediateDirectories: true)
+            }
+            alpha = store.addProject(at: home.appendingPathComponent("Alpha"))
+            beta = store.addProject(at: home.appendingPathComponent("Beta"))
+            @MainActor func finished(_ title: String, in project: UUID, _ status: TaskStatus = .completed) -> UUID {
+                var task = AgentTask(projectID: project, title: title)
+                task.status = status
+                task.lastMessage = "Made-up result for \(title)."
+                task.finishedAt = Date()
+                store.tasks.append(task)
+                store.transcripts[task.id] = [TranscriptEvent(kind: .userPrompt(title, auto: false)),
+                                              TranscriptEvent(kind: .assistantText("Made-up result for \(title)."))]
+                return task.id
+            }
+            _ = finished("Alpha older task", in: alpha)
+            _ = finished("Beta task", in: beta, .failed)
+            first = finished("Alpha newest task", in: alpha)
+            // Still has work of its own waiting, so it must not be archivable.
+            var waiting = AgentTask(projectID: beta, title: "Beta waiting task")
+            waiting.pendingPrompts = [PendingPrompt(text: "later")]
+            waiting.retryAt = .distantFuture
+            store.tasks.append(waiting)
+            store.selection = .project(alpha)
+            store.selectedTaskID = first
+            NSApp.activate(ignoringOtherApps: true)
+            window()?.makeKeyAndOrderFront(nil)
+            state("start")
+            log.append("archiving a task with work waiting: \(store.archive(waiting.id)) alert=\(store.alert ?? "none")")
+            store.alert = nil
+        }
+        after(3) {
+            // Hold a drag over Archive for a moment, to picture how the row looks as a target.
+            guard let prefix, let window = window(), let pasteboard = pickUp(row: 0),
+                  let target = dropTargets().first else { return }
+            let rect = target.convert(target.bounds, to: nil)
+            let drag = StagedDrag(pasteboard: pasteboard, location: NSPoint(x: rect.midX, y: rect.midY), window: window)
+            drag.lastAnswer = target.draggingEntered(drag)
+            after(0.6) {
+                DebugSnapshot.capture(prefix: prefix, name: "hover")
+                target.draggingExited(drag)
+            }
+        }
+        after(4) {
+            log.append("project list, dragging its first row (the newest Alpha task) onto Archive:")
+            guard let pasteboard = pickUp(row: 0) else { log.append("  no draggable task row"); return }
+            offer(pasteboard, dropOn: 0)
+        }
+        after(5.5) {
+            state("after dropping on Archive")
+            store.selection = .archive
+            store.selectedTaskID = first
+        }
+        after(7) {
+            if let prefix { DebugSnapshot.capture(prefix: prefix, name: "archive") }
+            log.append("archive list, dragging its task row onto Beta (not its project):")
+            // Row 0 of the archive list is the Alpha folder; row 1 is the task inside it.
+            guard let pasteboard = pickUp(row: 1) else { log.append("  no draggable task row"); return }
+            offer(pasteboard, dropOn: 2)
+            after(1) {
+                state("after dropping on Beta")
+                log.append("the same task onto Alpha (its project):")
+                offer(pasteboard, dropOn: 1)
+            }
+        }
+        after(10) {
+            state("after dropping on Alpha")
+            if let prefix { DebugSnapshot.capture(prefix: prefix, name: "restored") }
+            try? log.joined(separator: "\n").write(toFile: out, atomically: true, encoding: .utf8)
         }
     }
 }

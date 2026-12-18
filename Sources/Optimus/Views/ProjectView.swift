@@ -7,7 +7,7 @@ struct ProjectView: View {
 
     private var selectedTask: AgentTask? {
         guard let id = store.selectedTaskID else { return nil }
-        return store.tasks.first { $0.id == id && $0.projectID == project.id }
+        return store.tasks.first { $0.id == id && $0.projectID == project.id && !$0.isArchived }
     }
 
     var body: some View {
@@ -46,50 +46,123 @@ struct ProjectView: View {
     }
 }
 
+/// What deleting several tasks takes with them, for the confirmation.
+func deletionWarning(_ tasks: [AgentTask]) -> String {
+    if tasks.count == 1 { return deletionWarning(tasks[0]) }
+    var text = "Their transcripts are removed from Optimus."
+    if tasks.contains(where: { $0.status == .running }) { text = "Those still running will be stopped. " + text }
+    text += tasks.contains(where: { $0.worktree != nil })
+        ? " Tasks that worked in a copy of their own lose that copy, with anything not yet applied to the project; other changes Claude made stay."
+        : " Any changes Claude made in the project stay as they are."
+    return text
+}
+
+/// What deleting a task takes with it, for the confirmation.
+func deletionWarning(_ task: AgentTask) -> String {
+    if task.worktree != nil {
+        return (task.status == .running ? "It is still running and will be stopped. " : "")
+            + "Its transcript is removed from Optimus, and so is its own copy of the project: anything it changed there that you haven't applied to the project is lost."
+    }
+    return task.status == .running
+        ? "It is still running and will be stopped. Its transcript is removed from Optimus; changes Claude already made in the project stay."
+        : "Its transcript is removed from Optimus. Any changes Claude made in the project stay as they are."
+}
+
 // MARK: - Task list
 
 struct TaskListColumn: View {
     @EnvironmentObject var store: AppStore
     let project: Project
-    @State private var pendingDelete: AgentTask?
+    /// Several rows can be selected, to archive or delete together. The task shown alongside
+    /// is the one selected by itself.
+    @State private var selected: Set<UUID> = []
+    @State private var pendingDelete: [AgentTask] = []
+    @State private var renaming: AgentTask?
 
     var body: some View {
         let tasks = store.tasks(for: project.id)
-        List(selection: $store.selectedTaskID) {
+        List(selection: $selected) {
             ForEach(tasks) { task in
                 TaskRow(task: task)
                     .tag(task.id)
-                    .contextMenu {
-                        if task.status.isActive {
-                            Button("Stop") { store.stop(task.id) }
-                        }
-                        if [.stopped, .interrupted, .failed].contains(task.status), task.sessionID != nil {
-                            Button("Resume") { store.send("Continue where you left off.", to: task.id) }
-                        }
-                        Divider()
-                        Button("Delete Task…", role: .destructive) { pendingDelete = task }
-                    }
+                    // Dragged onto Archive in the sidebar, the task is put away there.
+                    .draggable(TaskDrag(id: task.id))
             }
         }
         .listStyle(.inset)
+        // The menu for the rows that were clicked: the selection, or the one row under the pointer.
+        .contextMenu(forSelectionType: UUID.self) { ids in
+            menu(for: tasks.filter { ids.contains($0.id) }, among: tasks)
+        }
+        .onDeleteCommand { pendingDelete = tasks.filter { selected.contains($0.id) } }
+        .onAppear { selected = store.selectedTaskID.map { [$0] } ?? [] }
+        .onChange(of: selected) {
+            if selected.count == 1 {
+                store.selectedTaskID = selected.first
+            } else if selected.isEmpty {
+                store.selectedTaskID = nil
+            }
+        }
+        // A task chosen from somewhere else: a notification, the status window, New Task.
+        .onChange(of: store.selectedTaskID) {
+            if let id = store.selectedTaskID {
+                if !selected.contains(id) { selected = [id] }
+            } else if !selected.isEmpty {
+                selected = []
+            }
+        }
+        .renames($renaming)
         .confirmationDialog(
-            "Delete “\(pendingDelete?.title ?? "")”?",
-            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
+            pendingDelete.count == 1 ? "Delete “\(pendingDelete[0].title)”?" : "Delete \(pendingDelete.count) tasks?",
+            isPresented: Binding(get: { !pendingDelete.isEmpty }, set: { if !$0 { pendingDelete = [] } })
         ) {
-            Button("Delete Task", role: .destructive) {
-                if let task = pendingDelete { store.deleteTask(task.id) }
-                pendingDelete = nil
+            Button(pendingDelete.count == 1 ? "Delete Task" : "Delete \(pendingDelete.count) Tasks", role: .destructive) {
+                for task in pendingDelete { store.deleteTask(task.id) }
+                pendingDelete = []
             }
         } message: {
-            Text(pendingDelete?.status == .running
-                 ? "It is still running and will be stopped. Its transcript is removed from Optimus; changes Claude already made in the project stay."
-                 : "Its transcript is removed from Optimus. Any changes Claude made in the project stay as they are.")
+            Text(deletionWarning(pendingDelete))
         }
         .overlay {
             if tasks.isEmpty {
                 Text("No tasks yet")
                     .foregroundStyle(.tertiary)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func menu(for chosen: [AgentTask], among tasks: [AgentTask]) -> some View {
+        if chosen.isEmpty {
+            // Clicked on the empty part of the list.
+            let finished = tasks.filter { $0.status == .completed }.count
+            Button(finished == 0 ? "Archive Finished Tasks" : "Archive \(finished) Finished Task\(finished == 1 ? "" : "s")") {
+                store.archiveFinished(in: project.id)
+            }
+            .disabled(finished == 0)
+        } else if chosen.count == 1, let task = chosen.first {
+            if task.status.isActive {
+                Button("Stop") { store.stop(task.id) }
+            }
+            if [.stopped, .interrupted, .failed].contains(task.status), task.sessionID != nil {
+                Button("Resume") { store.send("Continue where you left off.", to: task.id) }
+            }
+            Button("Rename…") { renaming = task }
+            Button("Archive") { store.archive(task.id) }
+                .disabled(!store.isAtRest(task))
+            Divider()
+            Button("Delete Task…", role: .destructive) { pendingDelete = [task] }
+        } else {
+            let resting = chosen.filter(store.isAtRest)
+            if chosen.contains(where: \.status.isActive) {
+                Button("Stop") { for task in chosen where task.status.isActive { store.stop(task.id) } }
+            }
+            Button(resting.count == chosen.count ? "Archive \(chosen.count) Tasks" : "Archive the \(resting.count) That Have Finished") {
+                for task in resting { store.archive(task.id) }
+            }
+            .disabled(resting.isEmpty)
+            Divider()
+            Button("Delete \(chosen.count) Tasks…", role: .destructive) { pendingDelete = chosen }
         }
     }
 }
@@ -130,9 +203,9 @@ struct TaskRow: View {
         case .running: return task.activity.isEmpty ? "Working…" : task.activity
         case .queued:
             if let retry = task.retryAt, retry > Date() {
-                return "Retrying at \(retry.formatted(date: .omitted, time: .shortened))"
+                return task.waitingOnLimit == true ? "Usage limit · resumes \(formatWhen(retry))" : "Retrying at \(formatWhen(retry))"
             }
-            return "Queued"
+            return task.activity.isEmpty ? "Queued" : task.activity
         default:
             let when = (task.finishedAt ?? task.updatedAt).formatted(.relative(presentation: .named))
             return "\(task.status.label) · \(when)"
@@ -184,10 +257,17 @@ struct NewTaskView: View {
     @State private var shortcuts: [LibraryItem] = []
     @State private var recall = PromptRecall()
     @State private var images: [String] = []
+    /// Whether the project's folder is in a git repository, which a copy of its own depends on.
+    @State private var inRepository = false
     @FocusState private var focused: Bool
 
     private var trimmed: String { prompt.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var canStart: Bool { !trimmed.isEmpty || !images.isEmpty }
+    private var isolate: Bool { inRepository && (store.project(project.id)?.isolateTasks ?? false) }
+    /// Other tasks at work in this same folder right now.
+    private var sharing: Int {
+        store.tasks.filter { $0.projectID == project.id && $0.status.isActive && $0.worktree == nil && $0.isolate != true }.count
+    }
 
     var body: some View {
         ScrollView {
@@ -302,6 +382,26 @@ struct NewTaskView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        if inRepository {
+                            Divider()
+                            Toggle(isOn: Binding(
+                                get: { store.project(project.id)?.isolateTasks ?? false },
+                                set: { store.setIsolateTasks($0, for: project.id) }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Work in a copy of the project")
+                                    Text("The task gets its own copy of the files as they are now, so it can't collide with other tasks or with your own edits. You review what it changed and apply it to the project when you're ready. Files git ignores, such as build output and installed packages, aren't copied.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    if sharing > 0, !isolate {
+                                        Label("\(sharing == 1 ? "Another task is" : "\(sharing) other tasks are") working in this folder right now. Turn this on to keep them out of each other's way.",
+                                              systemImage: "exclamationmark.triangle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                            }
+                        }
                         Divider()
                         Picker("Permissions", selection: $mode) {
                             ForEach(PermissionMode.allCases) { Text($0.label).tag($0) }
@@ -336,10 +436,16 @@ struct NewTaskView: View {
             focused = true
             loadShortcuts()
         }
+        .task(id: project.path) {
+            let path = project.path
+            inRepository = await Task.detached { Git.location(of: path) != nil }.value
+        }
         // A choice is kept as soon as it is made, not only once a task is started with it.
-        .onChange(of: mode) { store.rememberChoices(mode: mode, in: project.id) }
-        .onChange(of: model) { store.rememberChoices(model: model, in: project.id) }
-        .onChange(of: effort) { store.rememberChoices(effort: effort, in: project.id) }
+        // Showing the composer fills these in from what was last chosen, which is not a choice:
+        // it must not rewrite this project's own defaults, which its schedules run with.
+        .onChange(of: mode) { if mode != Preferences.permissionMode { store.rememberChoices(mode: mode, in: project.id) } }
+        .onChange(of: model) { if model != Preferences.model { store.rememberChoices(model: model, in: project.id) } }
+        .onChange(of: effort) { if effort != Preferences.effort { store.rememberChoices(effort: effort, in: project.id) } }
         .onChange(of: prompt) { store.promptDrafts[project.id] = prompt.isEmpty ? nil : prompt }
         .pastesImages(when: focused) { images += $0 }
         // File > Start Task (⌘↩) runs this while there is something to start.
@@ -370,7 +476,7 @@ struct NewTaskView: View {
         let id = store.createTask(projectID: project.id, prompt: text, continuous: continuous,
                                   maxIterations: maxIterations, permissionMode: mode, model: model, effort: effort,
                                   budgetUSD: continuous ? budget.flatMap { $0 > 0 ? $0 : nil } : nil,
-                                  images: images)
+                                  images: images, isolate: isolate)
         prompt = ""
         // Dropped here too: this view is replaced by the task before it can react to the empty prompt.
         store.promptDrafts[project.id] = nil
@@ -433,6 +539,66 @@ struct BlockedToolsBanner: View {
             .background(Color.orange.opacity(0.12))
             .overlay(alignment: .top) { Divider() }
         }
+    }
+}
+
+/// Shown while a running task waits to be told whether it may use a tool.
+struct ApprovalBanner: View {
+    @EnvironmentObject var store: AppStore
+    let taskID: UUID
+    let request: ApprovalRequest
+    let deadline: Date?
+
+    private var title: String {
+        switch request.tool {
+        case "ExitPlanMode": return "Claude has a plan and is asking to carry it out"
+        case "Bash": return "Claude is asking to run a command"
+        default: return "Claude is asking to use \(ToolRule.label(request.tool))"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: "questionmark.circle.fill")
+                .font(.callout.weight(.semibold))
+            if !request.summary.isEmpty {
+                Text(request.summary)
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled)
+                    .lineLimit(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+            }
+            HStack(spacing: 4) {
+                if let reason = request.reason, !reason.isEmpty { Text(reason + ".") }
+                if let deadline {
+                    Text("The task is waiting. Unanswered, this is refused at \(deadline.formatted(date: .omitted, time: .shortened)) and it carries on.")
+                } else {
+                    Text("The task waits until you answer.")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            HStack {
+                Button("Allow") { store.answerApproval(taskID, allow: true) }
+                    .buttonStyle(.borderedProminent)
+                    .help("Let it go ahead this once")
+                if request.server != nil {
+                    Button("Always Allow This Tool") { store.answerApproval(taskID, allow: true, always: true) }
+                        .help("Allow it now and in every later task in this project")
+                } else if request.suggestions != nil, request.tool != "ExitPlanMode" {
+                    Button("Allow and Don't Ask Again") { store.answerApproval(taskID, allow: true, always: true) }
+                        .help("Allow this, and the same thing again without asking, for as long as this task's Claude Code process stays open")
+                }
+                Button("Deny") { store.answerApproval(taskID, allow: false) }
+                    .help("Refuse it. Claude is told you said no and carries on without it.")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.blue.opacity(0.12))
+        .overlay(alignment: .top) { Divider() }
     }
 }
 
@@ -576,7 +742,15 @@ struct TaskDetailView: View {
     @State private var confirmDelete = false
     @State private var recall = PromptRecall()
     @State private var images: [String] = []
+    @State private var showingChanges = false
+    @State private var renaming: AgentTask?
+    @State private var editingPasses = false
+    @State private var passes = 10
+    @State private var budgetText = ""
     @FocusState private var replyFocused: Bool
+
+    /// Whether there is anything to compare the task's files against.
+    private var tracksChanges: Bool { task.worktree != nil || task.start != nil }
 
     private var trimmedReply: String { reply.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -584,144 +758,312 @@ struct TaskDetailView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            TranscriptView(events: store.transcripts[task.id] ?? [], isRunning: task.status == .running,
-                           activity: task.activity)
+            if showingChanges, tracksChanges {
+                ChangesView(task: task)
+            } else {
+                TranscriptView(events: store.transcripts[task.id] ?? [], isRunning: task.status == .running,
+                               activity: task.activity)
+                    .environment(\.fullToolResult) { [id = task.id] toolUse in
+                        await AppStore.shared.fullResult(of: toolUse, in: id)
+                    }
+            }
             // Shown while the task is still running too: the retry message queues behind the current pass.
             // and they step aside once a message is waiting, so a retry can't be queued twice.
-            if !task.pendingPrompts.contains(where: { !$0.auto }) {
-                BlockedToolsBanner(taskID: task.id, tools: store.blockedTools(for: task.id))
-                RefusedCommandsBanner(taskID: task.id, count: store.refusedCommandCount(for: task.id),
-                                      mode: task.permissionMode)
+            if task.isArchived {
+                // An archived task is a record to read: it is put back before it is given more to do.
+                Divider()
+                archivedBar
+            } else {
+                if let request = store.approvals[task.id] {
+                    ApprovalBanner(taskID: task.id, request: request, deadline: store.approvalDeadline(for: task.id))
+                }
+                if !task.pendingPrompts.contains(where: { !$0.auto }) {
+                    BlockedToolsBanner(taskID: task.id, tools: store.blockedTools(for: task.id))
+                    RefusedCommandsBanner(taskID: task.id, count: store.refusedCommandCount(for: task.id),
+                                          mode: task.permissionMode)
+                }
+                Divider()
+                composer
             }
-            Divider()
-            composer
         }
-        .onAppear {
-            store.ensureTranscript(task.id)
-            store.markRead(task.id)
-        }
+        .onAppear { store.markRead(task.id) }
+        .task(id: task.id) { await store.loadTranscript(task.id) }
         .onChange(of: task.unread) { store.markRead(task.id) }
+        .renames($renaming)
         .confirmationDialog("Delete this task?", isPresented: $confirmDelete) {
             Button("Delete Task", role: .destructive) { store.deleteTask(task.id) }
         } message: {
-            Text(task.status == .running
-                 ? "It is still running and will be stopped. Its transcript is removed from Optimus; changes Claude already made in the project stay."
-                 : "Its transcript is removed from Optimus. Any changes Claude made in the project stay as they are.")
+            Text(deletionWarning(task))
         }
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
                 Text(task.title).font(.headline).lineLimit(1)
-                HStack(spacing: 8) {
-                    StatusPill(status: task.status)
-                    if task.continuous {
-                        Label("Pass \(task.iteration + 1) of \(task.maxIterations)", systemImage: "repeat")
-                    }
-                    Menu {
-                        Picker("Permissions", selection: Binding(
-                            get: { task.permissionMode },
-                            set: { store.setPermissionMode($0, for: task.id) }
-                        )) {
-                            ForEach(PermissionMode.allCases) { Text($0.label).tag($0) }
-                        }
-                        .pickerStyle(.inline)
-                    } label: {
-                        Label(task.permissionMode.label, systemImage: "lock.shield")
-                    }
-                    .menuStyle(.button)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .help("Permission mode. A change applies from the next pass or message.")
-                    Menu {
-                        Picker("Effort", selection: Binding(
-                            get: { task.effort ?? "" },
-                            set: { store.setEffort($0, for: task.id) }
-                        )) {
-                            ForEach(Effort.choices, id: \.id) { Text($0.label).tag($0.id) }
-                        }
-                        .pickerStyle(.inline)
-                    } label: {
-                        Label(task.effort == nil ? "Effort" : Effort.label(task.effort), systemImage: "gauge.with.dots.needle.33percent")
-                    }
-                    .menuStyle(.button)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .help("Reasoning effort. Lower is quicker and cheaper. A change applies from the next pass or message.")
-                    if !task.model.isEmpty { Text(task.model.capitalized) }
-                    if task.turns > 0 { Text(task.turns == 1 ? "1 turn" : "\(task.turns) turns") }
-                    if let context = task.contextTokens, context > 0 {
-                        Text("\(formatTokens(context)) context")
-                            .foregroundStyle(context > 200_000 ? Color.orange : Color.secondary)
-                            .help("How much conversation every step of this task re-reads. Smaller is cheaper and faster. Optimus compacts it automatically past the limit in Settings; /clear empties it.")
-                    }
-                    if task.costUSD > 0 {
-                        Text(task.budgetUSD.map { "\(formatCost(task.costUSD)) of \(formatCost($0))" }
-                             ?? formatCost(task.costUSD))
-                    }
-                    if task.status == .running, let started = task.startedAt {
-                        Text(started, style: .timer).monospacedDigit()
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-            Spacer()
+                Spacer(minLength: 8)
 
-            if task.status.isActive {
-                Button {
-                    store.stop(task.id)
-                } label: {
-                    Label("Stop", systemImage: "stop.fill")
+                if tracksChanges {
+                    Picker("Show", selection: $showingChanges) {
+                        Text("Transcript").tag(false)
+                        Text("Changes").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .help(task.worktree == nil ? "What Claude said and did, or the files it changed"
+                          : "What Claude said and did, or the files it changed in its own copy of the project")
                 }
-                // Esc stops the task on screen, as it interrupts Claude Code in a terminal.
-                .keyboardShortcut(.cancelAction)
-                .help("Stop this task (Esc). You can resume it afterwards.")
-            } else if [.stopped, .interrupted, .failed].contains(task.status), task.sessionID != nil {
-                Button {
-                    store.send("Continue where you left off.", to: task.id)
-                } label: {
-                    Label("Resume", systemImage: "play.fill")
-                }
-            }
 
-            Menu {
-                Button("Open Session in Terminal") { store.openInTerminal(task.id) }
-                    .disabled(task.sessionID == nil || task.status == .running)
-                if let sid = task.sessionID {
-                    Button("Copy Session ID") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(sid, forType: .string)
+                if task.status.isActive {
+                    Button {
+                        store.stop(task.id)
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                    }
+                    // Esc stops the task on screen, as it interrupts Claude Code in a terminal.
+                    .keyboardShortcut(.cancelAction)
+                    .help("Stop this task (Esc). You can resume it afterwards.")
+                } else if [.stopped, .interrupted, .failed].contains(task.status), task.sessionID != nil, !task.isArchived {
+                    Button {
+                        store.send("Continue where you left off.", to: task.id)
+                    } label: {
+                        Label("Resume", systemImage: "play.fill")
                     }
                 }
-                Divider()
-                Button("Delete Task…", role: .destructive) { confirmDelete = true }
-            } label: {
-                Image(systemName: "ellipsis.circle")
+
+                Menu {
+                    Button("Open Session in Terminal") { store.openInTerminal(task.id) }
+                        .disabled(task.sessionID == nil || task.status == .running)
+                    if let sid = task.sessionID {
+                        Button("Copy Session ID") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(sid, forType: .string)
+                        }
+                    }
+                    Divider()
+                    Button("Rename…") { renaming = task }
+                    if task.isArchived {
+                        Button("Restore to Project") { store.unarchive(task.id) }
+                    } else {
+                        Button("Archive") { store.archive(task.id) }
+                            .disabled(!store.isAtRest(task))
+                    }
+                    Button("Delete Task…", role: .destructive) { confirmDelete = true }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+            // In a narrow window the less telling figures step aside rather than wrap.
+            ViewThatFits(in: .horizontal) {
+                details(compact: false)
+                details(compact: true)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
     }
 
+    private func details(compact: Bool) -> some View {
+        HStack(spacing: 8) {
+            StatusPill(status: task.status)
+            Button {
+                passes = task.maxIterations
+                budgetText = task.budgetUSD.map { String(format: "%.2f", $0) } ?? ""
+                editingPasses = true
+            } label: {
+                Label(task.continuous ? "Pass \(task.iteration + 1) of \(task.maxIterations)" : (compact ? "" : "One pass"),
+                      systemImage: "repeat")
+            }
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(task.isArchived)
+            .help(task.continuous ? "Keeps going until it's done. Click to change its limits."
+                  : "Stops after each pass. Click to have it keep going until it's done.")
+            .popover(isPresented: $editingPasses, arrowEdge: .bottom) { passesPopover }
+            if task.worktree != nil || task.isolate == true {
+                Label(compact ? "" : "Own copy", systemImage: "square.on.square")
+                    .help(task.worktree.map { "Works in a copy of the project, on the branch \($0.branch). See Changes to apply what it did." }
+                          ?? "Works in a copy of the project")
+            }
+            Menu {
+                Picker("Permissions", selection: Binding(
+                    get: { task.permissionMode },
+                    set: { store.setPermissionMode($0, for: task.id) }
+                )) {
+                    ForEach(PermissionMode.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                Label(task.permissionMode.label, systemImage: "lock.shield")
+            }
+            .menuStyle(.button)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(task.isArchived)
+            .help("Permission mode. A change applies from the next pass or message.")
+            Menu {
+                Picker("Effort", selection: Binding(
+                    get: { task.effort ?? "" },
+                    set: { store.setEffort($0, for: task.id) }
+                )) {
+                    ForEach(Effort.choices, id: \.id) { Text($0.label).tag($0.id) }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                Label(task.effort == nil ? "Effort" : Effort.label(task.effort), systemImage: "gauge.with.dots.needle.33percent")
+            }
+            .menuStyle(.button)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(task.isArchived)
+            .help("Reasoning effort. Lower is quicker and cheaper. A change applies from the next pass or message.")
+            Menu {
+                Picker("Model", selection: Binding(
+                    get: { task.model },
+                    set: { store.setModel($0, for: task.id) }
+                )) {
+                    ForEach(modelChoices, id: \.id) { Text($0.label).tag($0.id) }
+                    // A model set some other way (a schedule, an older build) is still shown.
+                    if !modelChoices.contains(where: { $0.id == task.model }) { Text(task.model).tag(task.model) }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                Label(task.model.isEmpty ? "Model" : (modelChoices.first { $0.id == task.model }?.label ?? task.model),
+                      systemImage: "cpu")
+            }
+            .menuStyle(.button)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(task.isArchived)
+            .help("Model. A change applies from the next pass or message.")
+            if task.turns > 0, !compact { Text(task.turns == 1 ? "1 turn" : "\(task.turns) turns") }
+            if let context = task.contextTokens, context > 0 {
+                Text(compact ? formatTokens(context) : "\(formatTokens(context)) context")
+                    .foregroundStyle(context > 200_000 ? Color.orange : Color.secondary)
+                    .help("How much conversation every step of this task re-reads. Smaller is cheaper and faster. Optimus compacts it automatically past the limit in Settings; /clear empties it.")
+            }
+            if task.costUSD > 0 {
+                Text(task.budgetUSD.map { "\(formatCost(task.costUSD)) of \(formatCost($0))" }
+                     ?? formatCost(task.costUSD))
+            }
+            if task.status == .running, let started = task.startedAt {
+                Text(started, style: .timer).monospacedDigit()
+            }
+        }
+        .lineLimit(1)
+    }
+
+    /// Whether the task keeps going by itself, and its limits, changeable while it runs.
+    private var passesPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("Keep going until it's done", isOn: Binding(
+                get: { task.continuous },
+                set: { store.setContinuous($0, passes: passes, budget: budget, for: task.id) }))
+            Text(task.continuous
+                 ? "After each pass Optimus asks Claude to continue, until Claude reports the task complete or blocked."
+                 : "Claude stops after each pass and waits for your next message.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if task.continuous {
+                Stepper("Stop and check with me after \(passes) passes", value: $passes, in: max(2, task.iteration + 1)...500)
+                    .onChange(of: passes) { store.setContinuous(true, passes: passes, budget: budget, for: task.id) }
+                HStack {
+                    Text("Spend limit")
+                    TextField("none", text: $budgetText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 80)
+                        .onChange(of: budgetText) { store.setContinuous(true, passes: passes, budget: budget, for: task.id) }
+                    Text("USD").foregroundStyle(.secondary)
+                }
+                if task.costUSD > 0 {
+                    Text("\(formatCost(task.costUSD)) spent so far.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 320)
+    }
+
+    private var budget: Double? {
+        Double(budgetText.replacingOccurrences(of: "$", with: "").trimmingCharacters(in: .whitespaces))
+    }
+
+    private var archivedBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "archivebox").foregroundStyle(.secondary)
+            Text("Archived\(task.archivedAt.map { " \($0.formatted(.relative(presentation: .named)))" } ?? ""). Restore it to \(store.project(task.projectID)?.name ?? "its project") to carry on with it.")
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer()
+            Button("Restore") { store.unarchive(task.id) }
+                .help("Put this task back in its project's list")
+        }
+        .padding(12)
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
+            queuedMessages
             AttachmentStrip(paths: $images)
             composerRow
         }
         .padding(12)
         .pastesImages(when: replyFocused) { images += $0 }
-        .overlay(alignment: .topLeading) {
-            let waiting = task.pendingPrompts.filter { !$0.auto }.count
-            if waiting > 0 {
-                Text("\(waiting) message\(waiting == 1 ? "" : "s") queued")
+    }
+
+    /// The messages waiting their turn, each of which can be taken back.
+    @ViewBuilder
+    private var queuedMessages: some View {
+        let waiting = Array(task.pendingPrompts.enumerated()).filter { !$0.element.auto }
+        if !waiting.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(task.status == .running ? "Queued for when this pass ends" : "Queued")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .padding(.leading, 14)
-                    .offset(y: -2)
+                ForEach(waiting, id: \.offset) { index, prompt in
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock").foregroundStyle(.secondary)
+                        Text(prompt.text.split(whereSeparator: \.isNewline).joined(separator: " "))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if let count = prompt.images?.count, count > 0 {
+                            Label("\(count)", systemImage: "photo").foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            // Back into the message box to change, ahead of anything being typed.
+                            if let taken = store.cancelPending(at: index, in: task.id) {
+                                reply = taken.text + (reply.isEmpty ? "" : "\n" + reply)
+                                images = (taken.images ?? []) + images
+                                replyFocused = true
+                            }
+                        } label: {
+                            Image(systemName: "pencil")
+                        }
+                        .help("Take this message back to change it")
+                        .accessibilityLabel("Edit queued message")
+                        Button {
+                            if let taken = store.cancelPending(at: index, in: task.id) {
+                                ImageAttachment.remove(taken.images ?? [])
+                            }
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .help("Don't send this message")
+                        .accessibilityLabel("Remove queued message")
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.callout)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                }
             }
         }
     }

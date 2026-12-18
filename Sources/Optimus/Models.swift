@@ -1,5 +1,7 @@
+import CoreTransferable
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Projects
 
@@ -20,6 +22,8 @@ struct Project: Identifiable, Codable, Hashable {
     var knownServers: [String]?
     /// Whether new tasks are told what earlier tasks in this project did. nil means yes.
     var shareHistory: Bool?
+    /// Whether new tasks here work in a copy of their own. nil means no.
+    var isolateTasks: Bool?
     var createdAt = Date()
 
     var url: URL { URL(fileURLWithPath: path) }
@@ -139,7 +143,34 @@ struct RunRecord: Codable, Hashable {
     var images: [String]?
 }
 
-struct AgentTask: Identifiable, Codable {
+/// A copy of the project that one task works in by itself: a git worktree, on a branch of its
+/// own, kept in Optimus's folder. Nothing the task does there reaches the project until its
+/// changes are applied.
+struct TaskWorktree: Codable, Hashable {
+    /// The repository the copy was made from.
+    var repo: String
+    /// The copy's top folder.
+    var root: String
+    /// Where the task runs inside the copy: the project's folder, mirrored.
+    var directory: String
+    var branch: String
+    /// The commit the copy started from: the project as it was then, uncommitted changes included.
+    var base: String
+    /// The copy's state the last time its changes were applied to the project.
+    var appliedTree: String?
+    var appliedAt: Date?
+}
+
+/// Where a project stood when a task that works in it directly began, to compare against later.
+struct TaskStart: Codable, Hashable {
+    var repo: String
+    /// The files as they were, uncommitted changes included. Git may discard this after a few
+    /// weeks, since nothing else refers to it; `head` is the fallback.
+    var tree: String
+    var head: String?
+}
+
+struct AgentTask: Identifiable, Codable, Equatable {
     var id = UUID()
     var projectID: UUID
     var title: String
@@ -171,6 +202,10 @@ struct AgentTask: Identifiable, Codable {
     var retries: Int?
     /// When set, the task waits until this time before its next pass.
     var retryAt: Date?
+    /// The wait is for the account's usage limit to reset, not a pause after an ordinary failure.
+    var waitingOnLimit: Bool?
+    /// How many times in a row the task has waited out the usage limit.
+    var limitWaits: Int?
     /// Reasoning effort (low … max); nil leaves it to Claude Code.
     var effort: String?
     /// The last pass was cut off by ending its process, so the session holds a request that
@@ -180,6 +215,15 @@ struct AgentTask: Identifiable, Codable {
     var contextTokens: Int?
     /// What the task's status goes back to once a history compaction has finished.
     var afterCompact: TaskStatus?
+    /// When the task was moved to the Archive. Nil while it is still listed in its project.
+    var archivedAt: Date?
+    /// Asked to work in a copy of the project rather than in the project itself.
+    var isolate: Bool?
+    /// The copy it works in, once made.
+    var worktree: TaskWorktree?
+    /// Where the project stood when the task began, for a task that works in it directly.
+    var start: TaskStart?
+    var isArchived: Bool { archivedAt != nil }
 
     var createdAt = Date()
     var updatedAt = Date()
@@ -228,6 +272,70 @@ struct Schedule: Identifiable, Codable, Hashable {
     var continuous = false
     var lastRun: Date?
     var nextRun = Date()
+
+    // Added later; optional so schedules saved before them still load.
+    /// Set for a schedule that runs at a time of day rather than every so often: minutes after
+    /// midnight, local time.
+    var timeOfDay: Int?
+    /// The days it runs on at that time, as Calendar numbers them (1 is Sunday). Nil or empty
+    /// means every day.
+    var weekdays: [Int]?
+    /// What its tasks run with. A schedule keeps its own, so changing a setting on some other
+    /// task in the project can't change what runs unattended.
+    var permissionMode: PermissionMode?
+    var model: String?
+    var effort: String?
+    /// For a continuous schedule: how many passes each run gets, and what it may spend.
+    var maxIterations: Int?
+    var budgetUSD: Double?
+    /// Each run works in a copy of the project rather than in the project itself.
+    var isolate: Bool?
+    /// How many of its finished runs stay listed in the project; older ones are archived as
+    /// new ones finish. Nil keeps them all.
+    var keepRuns: Int?
+
+    /// When the schedule is next due, counting from `date`.
+    func next(after date: Date, calendar: Calendar = .current) -> Date {
+        guard let timeOfDay else {
+            return date.addingTimeInterval(Double(max(1, intervalMinutes)) * 60)
+        }
+        var wanted = DateComponents()
+        wanted.hour = timeOfDay / 60
+        wanted.minute = timeOfDay % 60
+        wanted.second = 0
+        let days = (weekdays ?? []).filter { (1...7).contains($0) }
+        guard !days.isEmpty else {
+            return calendar.nextDate(after: date, matching: wanted, matchingPolicy: .nextTime) ?? date.addingTimeInterval(86_400)
+        }
+        return days.compactMap { day -> Date? in
+            var components = wanted
+            components.weekday = day
+            return calendar.nextDate(after: date, matching: components, matchingPolicy: .nextTime)
+        }.min() ?? date.addingTimeInterval(86_400)
+    }
+
+    /// How often it runs, for a list: "every 2 hours", "weekdays at 9:00 AM".
+    var cadence: String {
+        guard let timeOfDay else { return formatInterval(minutes: intervalMinutes) }
+        var components = DateComponents()
+        components.hour = timeOfDay / 60
+        components.minute = timeOfDay % 60
+        let time = Calendar.current.date(from: components)?.formatted(date: .omitted, time: .shortened)
+            ?? String(format: "%d:%02d", timeOfDay / 60, timeOfDay % 60)
+        let days = Set((weekdays ?? []).filter { (1...7).contains($0) })
+        let which: String
+        switch days {
+        case [], Set(1...7): which = "every day"
+        case [2, 3, 4, 5, 6]: which = "weekdays"
+        case [1, 7]: which = "weekends"
+        default:
+            let names = Calendar.current.shortWeekdaySymbols
+            // In the order the week runs here, not always from Sunday.
+            let first = Calendar.current.firstWeekday
+            which = days.sorted { ($0 - first + 7) % 7 < ($1 - first + 7) % 7 }.map { names[$0 - 1] }.joined(separator: ", ")
+        }
+        return "\(which) at \(time)"
+    }
 }
 
 // MARK: - Settings
@@ -246,6 +354,32 @@ struct AppSettings: Codable, Hashable {
     /// default; 0 turns it off.
     var compactAbove: Int?
     var compactLimit: Int { compactAbove ?? 150_000 }
+    /// How many minutes a task waits for an answer when it asks to use something its permission
+    /// mode doesn't cover. nil means the default; 0 means don't ask, refuse at once; a negative
+    /// number means wait as long as it takes.
+    var approvalWait: Int?
+    var approvalMinutes: Int { approvalWait ?? 5 }
+}
+
+/// A running task asking whether it may use a tool: something its permission mode would have
+/// stopped to ask a person about.
+struct ApprovalRequest: Identifiable, Equatable {
+    /// Claude Code's id for the question, which the answer quotes.
+    var id: String
+    var tool: String
+    /// The command, file or description, on one line.
+    var summary: String
+    /// Why it needs asking, in Claude Code's words.
+    var reason: String?
+    /// The tool's input as JSON, handed back unchanged with a yes.
+    var input: String
+    var toolUseID: String?
+    /// Rules Claude Code suggests would cover this in future, as JSON.
+    var suggestions: String?
+    var askedAt = Date()
+
+    /// The MCP server the tool belongs to, if it is one.
+    var server: String? { ToolRule.server(of: tool) }
 }
 
 /// Turns a Markdown reply into a plain one-line snippet for cards and lists.
@@ -267,6 +401,13 @@ struct PersistedState: Codable {
 
 // MARK: - Transcript
 
+/// One replacement an editing tool made: the text that was there and the text put in its place.
+/// A file written whole has nothing for `old`.
+struct FileEdit: Equatable {
+    var old: String
+    var new: String
+}
+
 struct ToolCall {
     var toolUseID: String
     var name: String
@@ -274,6 +415,20 @@ struct ToolCall {
     var input: String
     var result: String?
     var isError = false
+    /// The file the call reads or writes, for the tools that work on one file.
+    var path: String?
+    /// What a subagent started by this call said and did.
+    var steps: [TranscriptEvent] = []
+    /// For an editing tool: what it replaced with what, to show as a change rather than as JSON.
+    var edits: [FileEdit]?
+    /// True when the result was too long to keep whole. The rest is still in the task's log.
+    var resultTruncated: Bool { result?.hasSuffix(StreamParser.truncationNote) ?? false }
+
+    /// True for a call that changed a file through one of Claude Code's editing tools.
+    var editedFile: String? {
+        guard !isError, ["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(name) else { return nil }
+        return path
+    }
 
     /// The tool name, when this call was refused because nobody was there to approve it.
     var deniedTool: String? {
@@ -352,6 +507,16 @@ struct TranscriptEvent: Identifiable {
     var kind: Kind
 }
 
+extension Array where Element == TranscriptEvent {
+    /// Every tool call here, including the ones subagents made, in the order they happened.
+    var toolCalls: [ToolCall] {
+        flatMap { event -> [ToolCall] in
+            guard case .tool(let call) = event.kind else { return [] }
+            return [call] + call.steps.toolCalls
+        }
+    }
+}
+
 // MARK: - Navigation
 
 enum SidebarItem: Hashable {
@@ -361,12 +526,34 @@ enum SidebarItem: Hashable {
     case library(LibraryKind)
     case config
     case schedules
+    case archive
+}
+
+/// A task being dragged: from a task list onto Archive in the sidebar, or from the Archive back
+/// onto its project. It carries a type of its own, so nothing else accepts it as text.
+struct TaskDrag: Codable, Transferable {
+    var id: UUID
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: .optimusTask)
+    }
+}
+
+extension UTType {
+    /// Declared in Info.plist, which a drop depends on: without the declaration the system
+    /// doesn't know the type holds data, and a dropped task arrives empty.
+    static let optimusTask = UTType(exportedAs: "dev.optimus.task")
 }
 
 // MARK: - Helpers
 
 func formatCost(_ usd: Double) -> String {
     usd < 0.005 ? "$0.00" : String(format: "$%.2f", usd)
+}
+
+/// A time for a sentence: just the time if it is today, the day as well if not.
+func formatWhen(_ date: Date) -> String {
+    date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .shortened)
 }
 
 func formatInterval(minutes: Int) -> String {

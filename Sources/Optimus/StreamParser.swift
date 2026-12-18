@@ -11,6 +11,12 @@ enum StreamItem {
     case rateLimit(RateLimitInfo)
     /// How many tokens of conversation a request carried.
     case context(Int)
+    /// Something a subagent said or did, with the id of the tool call that started the subagent.
+    indirect case nested(parent: String, StreamItem)
+    /// The task is asking whether it may use a tool, and waiting for the answer.
+    case approval(ApprovalRequest)
+    /// A question asked earlier no longer needs an answer.
+    case approvalWithdrawn(id: String)
 }
 
 enum StreamParser {
@@ -21,6 +27,18 @@ enum StreamParser {
               let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               let type = obj["type"] as? String
         else { return [] }
+
+        // A subagent's messages are told apart by the call that started it.
+        if let parent = obj["parent_tool_use_id"] as? String, type == "assistant" || type == "user" {
+            var own = obj
+            own["parent_tool_use_id"] = nil
+            guard let data = try? JSONSerialization.data(withJSONObject: own) else { return [] }
+            return parse(data).compactMap { item -> StreamItem? in
+                // Its conversation is its own: the size of it says nothing about the task's.
+                if case .context = item { return nil }
+                return .nested(parent: parent, item)
+            }
+        }
 
         switch type {
         case "system":
@@ -38,8 +56,7 @@ enum StreamParser {
             guard let message = obj["message"] as? [String: Any],
                   let content = message["content"] as? [[String: Any]] else { return [] }
             var size: [StreamItem] = []
-            // Requests made by subagents carry their own, separate conversations.
-            if obj["parent_tool_use_id"] as? String == nil, let usage = message["usage"] as? [String: Any] {
+            if let usage = message["usage"] as? [String: Any] {
                 let tokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
                     .reduce(0) { $0 + ((usage[$1] as? NSNumber)?.intValue ?? 0) }
                 if tokens > 0 { size = [.context(tokens)] }
@@ -61,7 +78,9 @@ enum StreamParser {
                         toolUseID: block["id"] as? String ?? UUID().uuidString,
                         name: name,
                         summary: summarize(tool: name, input: input),
-                        input: pretty(input)
+                        input: pretty(input),
+                        path: input["file_path"] as? String ?? input["notebook_path"] as? String,
+                        edits: edits(tool: name, input: input)
                     ))
                 default:
                     return nil
@@ -80,6 +99,26 @@ enum StreamParser {
                     isError: block["is_error"] as? Bool ?? false
                 )
             }
+
+        case "control_request":
+            guard let request = obj["request"] as? [String: Any], request["subtype"] as? String == "can_use_tool",
+                  let id = obj["request_id"] as? String, let tool = request["tool_name"] as? String else { return [] }
+            let input = request["input"] as? [String: Any] ?? [:]
+            func json(_ value: Any?) -> String? {
+                guard let value, JSONSerialization.isValidJSONObject(value),
+                      let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
+                return String(decoding: data, as: UTF8.self)
+            }
+            var summary = summarize(tool: tool, input: input)
+            // For a command, the command itself is what is being approved, not its description.
+            if tool == "Bash", let command = input["command"] as? String { summary = command }
+            return [.approval(ApprovalRequest(
+                id: id, tool: tool, summary: summary, reason: request["decision_reason"] as? String,
+                input: json(input) ?? "{}", toolUseID: request["tool_use_id"] as? String,
+                suggestions: json(request["permission_suggestions"])))]
+
+        case "control_cancel_request":
+            return (obj["request_id"] as? String).map { [.approvalWithdrawn(id: $0)] } ?? []
 
         case "rate_limit_event":
             guard let info = obj["rate_limit_info"] as? [String: Any], let status = info["status"] as? String else { return [] }
@@ -115,7 +154,7 @@ enum StreamParser {
     static func ingest(_ items: [StreamItem], into events: inout [TranscriptEvent]) {
         for item in items {
             switch item {
-            case .sessionInit, .rateLimit, .context:
+            case .sessionInit, .rateLimit, .context, .approval, .approvalWithdrawn:
                 break
             case .text(let t):
                 events.append(TranscriptEvent(kind: .assistantText(t)))
@@ -134,8 +173,29 @@ enum StreamParser {
                 }
             case .result(let info):
                 events.append(TranscriptEvent(kind: .result(info)))
+            case .nested(let parent, let inner):
+                // Filed under the call that started the subagent. If that call can't be found
+                // (its line was cleared away, say), it is shown in the open rather than lost.
+                if !file(inner, under: parent, in: &events) { ingest([inner], into: &events) }
             }
         }
+    }
+
+    /// Adds a subagent's item to the steps of the call that started it, however deep that call is.
+    private static func file(_ item: StreamItem, under parent: String, in events: inout [TranscriptEvent]) -> Bool {
+        for i in events.indices.reversed() {
+            guard case .tool(var call) = events[i].kind else { continue }
+            if call.toolUseID == parent {
+                ingest([item], into: &call.steps)
+                events[i].kind = .tool(call)
+                return true
+            }
+            if !call.steps.isEmpty, file(item, under: parent, in: &call.steps) {
+                events[i].kind = .tool(call)
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Formatting
@@ -161,15 +221,50 @@ enum StreamParser {
         return ""
     }
 
+    static let markers = ["OPTIMUS_COMPLETE", "OPTIMUS_BLOCKED"]
+
+    /// What may sit around a signal without making it anything else: space, Markdown emphasis,
+    /// quotes and a full stop.
+    private static let markerWrapping = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "*`\"'."))
+
+    /// True when the text gives the signal: on a line of its own, or as its very last word.
+    /// A signal that is only mentioned in passing ("I documented OPTIMUS_COMPLETE in the README")
+    /// is not one, which matters when the task is about Optimus itself.
+    static func hasMarker(_ marker: String, in text: String) -> Bool {
+        if text.split(whereSeparator: \.isNewline).contains(where: { $0.trimmingCharacters(in: markerWrapping) == marker }) {
+            return true
+        }
+        return endsWithMarker(marker, text) != nil
+    }
+
+    /// Where a signal that closes the text begins, if it does close it and stands as a word.
+    private static func endsWithMarker(_ marker: String, _ text: String) -> String.Index? {
+        var end = text.endIndex
+        while end > text.startIndex, let last = text[..<end].unicodeScalars.last, markerWrapping.contains(last) {
+            end = text.index(before: end)
+        }
+        guard text[..<end].hasSuffix(marker) else { return nil }
+        var start = text.index(end, offsetBy: -marker.count)
+        if start > text.startIndex {
+            guard let before = text[..<start].unicodeScalars.last, markerWrapping.contains(before) else { return nil }
+        }
+        // Take the wrapping in front of it along: "…done. **OPTIMUS_COMPLETE**" leaves "…done."
+        while start > text.startIndex, let before = text[..<start].unicodeScalars.last,
+              markerWrapping.subtracting(CharacterSet(charactersIn: ".")).contains(before) {
+            start = text.index(before: start)
+        }
+        return start
+    }
+
     /// Removes Optimus's own completion signals, which are plumbing rather than something to read.
     static func stripMarkers(_ text: String) -> String {
-        text.split(separator: "\n", omittingEmptySubsequences: false)
-            .filter { line in
-                let t = line.trimmingCharacters(in: .whitespaces)
-                return t != "OPTIMUS_COMPLETE" && t != "OPTIMUS_BLOCKED"
-            }
+        var kept = text.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { line in !markers.contains(line.trimmingCharacters(in: markerWrapping)) }
             .joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        for marker in markers {
+            if let start = endsWithMarker(marker, kept) { kept = String(kept[..<start]) }
+        }
+        return kept.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func oneLine(_ s: String) -> String {
@@ -196,7 +291,48 @@ enum StreamParser {
         return ""
     }
 
+    static let truncationNote = "\n… (truncated)"
+
     private static func clip(_ s: String) -> String {
-        s.count > maxToolText ? String(s.prefix(maxToolText)) + "\n… (truncated)" : s
+        s.count > maxToolText ? String(s.prefix(maxToolText)) + truncationNote : s
+    }
+
+    /// What an editing tool was asked to replace with what, or nil for any other tool.
+    static func edits(tool: String, input: [String: Any]) -> [FileEdit]? {
+        func edit(_ fields: [String: Any]) -> FileEdit? {
+            guard let new = fields["new_string"] as? String else { return nil }
+            return FileEdit(old: clip(fields["old_string"] as? String ?? ""), new: clip(new))
+        }
+        switch tool {
+        case "Edit":
+            return edit(input).map { [$0] }
+        case "MultiEdit":
+            let all = (input["edits"] as? [[String: Any]] ?? []).compactMap(edit)
+            return all.isEmpty ? nil : all
+        case "Write":
+            return (input["content"] as? String).map { [FileEdit(old: "", new: clip($0))] }
+        default:
+            return nil
+        }
+    }
+
+    /// The whole of a tool's result, read back from a run's log, for one too long to keep in
+    /// the transcript. Nil if the log doesn't hold it.
+    static func fullToolResult(_ toolUseID: String, inLog path: String) -> String? {
+        guard !toolUseID.isEmpty, let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
+        var from = text.startIndex
+        while let found = text.range(of: toolUseID, range: from..<text.endIndex) {
+            let lineStart = text[..<found.lowerBound].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
+            let lineEnd = text[found.upperBound...].firstIndex(of: "\n") ?? text.endIndex
+            if let object = try? JSONSerialization.jsonObject(with: Data(text[lineStart..<lineEnd].utf8)) as? [String: Any],
+               object["type"] as? String == "user", let message = object["message"] as? [String: Any],
+               let content = message["content"] as? [[String: Any]],
+               let block = content.first(where: { $0["type"] as? String == "tool_result" && $0["tool_use_id"] as? String == toolUseID }) {
+                return flatten(block["content"])
+            }
+            from = lineEnd
+        }
+        return nil
     }
 }

@@ -11,7 +11,7 @@ struct StatusList: View {
     var onOpen: (UUID) -> Void
 
     private var active: [AgentTask] {
-        store.tasks.filter { $0.status.isActive }
+        store.tasks.filter { $0.status.isActive && !$0.isArchived }
             .sorted { ($0.status == .running ? 0 : 1, $0.updatedAt) < ($1.status == .running ? 0 : 1, $1.updatedAt) }
     }
 
@@ -41,6 +41,8 @@ struct StatusList: View {
                                 .disabled(recent.first?.id == task.id)
                                 Button("Sort by Most Recent") { store.resetRecentOrder() }
                                     .disabled(store.settings.recentOrder?.isEmpty ?? true)
+                                Divider()
+                                Button("Archive") { store.archive(task.id) }
                             }
                     }
                     .onMove { source, destination in
@@ -179,9 +181,11 @@ struct StatusRowContent: View {
         case .running: return task.activity.isEmpty ? "Working…" : task.activity
         case .queued:
             if let retry = task.retryAt, retry > Date() {
-                return "Last pass failed — retrying at \(retry.formatted(date: .omitted, time: .shortened))"
+                return task.waitingOnLimit == true
+                    ? "Usage limit reached — carries on at \(formatWhen(retry))"
+                    : "Last pass failed — retrying at \(formatWhen(retry))"
             }
-            return "Waiting for a free slot"
+            return task.activity.isEmpty ? "Waiting for a free slot" : task.activity
         default: return task.lastMessage.isEmpty ? task.status.label : plainSnippet(task.lastMessage)
         }
     }

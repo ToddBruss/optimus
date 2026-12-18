@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 import UserNotifications
 
@@ -30,6 +31,12 @@ struct OptimusApp: App {
                 StartTaskCommand()
                 Button("Add Project…") { ProjectPicker.addProject(to: store) }
                     .keyboardShortcut("o")
+                Divider()
+                Button("Search Tasks…") {
+                    store.showMainWindow.send()
+                    store.focusSearch.send()
+                }
+                .keyboardShortcut("f", modifiers: [.command, .option])
             }
             CommandGroup(after: .windowArrangement) {
                 OpenStatusWindowButton()
@@ -74,7 +81,13 @@ struct MenuBarLabel: View {
         HStack(spacing: 3) {
             Image(systemName: store.runningCount > 0 ? "bolt.fill" : "bolt")
             if store.runningCount > 0 { Text("\(store.runningCount)") }
+            // Something is waiting on the user: failed, interrupted, or asking a question.
+            if store.attentionCount > 0 {
+                Image(systemName: "hand.raised.fill")
+                Text("\(store.attentionCount)")
+            }
         }
+        .accessibilityLabel("Optimus: \(store.runningCount) running, \(store.attentionCount) need you")
         .onReceive(store.showMainWindow) {
             openWindow(id: "main")
             NSApp.activate(ignoringOtherApps: true)
@@ -118,9 +131,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse) async {
         let raw = response.notification.request.content.userInfo["task"] as? String
+        let action = response.actionIdentifier
+        let text = (response as? UNTextInputNotificationResponse)?.userText
         await MainActor.run {
-            if let raw, let id = UUID(uuidString: raw) { AppStore.shared.reveal(id) }
-            AppStore.shared.showMainWindow.send()
+            let id = raw.flatMap { UUID(uuidString: $0) }
+            switch action {
+            case UNNotificationDefaultActionIdentifier:
+                // A click on the notification itself: show the task.
+                if let id { AppStore.shared.reveal(id) }
+                AppStore.shared.showMainWindow.send()
+            case UNNotificationDismissActionIdentifier:
+                break
+            default:
+                // One of its buttons: do that, and leave whatever is on screen alone.
+                if let id { AppStore.shared.handleNotification(action: action, taskID: id, text: text) }
+            }
         }
     }
 }
@@ -151,6 +176,9 @@ struct SettingsView: View {
     @AppStorage("statusFloating") private var statusFloating = true
     /// Looked up when the pane opens or the path changes, not on every redraw.
     @State private var found: String?
+    @State private var opensAtLogin = false
+    @State private var loginProblem: String?
+    @State private var storage: Int64?
 
     var body: some View {
         Form {
@@ -162,10 +190,33 @@ struct SettingsView: View {
                     .foregroundStyle(found == nil ? Color.orange : Color.secondary)
                     .textSelection(.enabled)
             }
+            Section("Storage") {
+                LabeledContent("Logs, attachments and task copies") {
+                    HStack {
+                        Text(storage.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "Measuring…")
+                            .foregroundStyle(.secondary)
+                        Button("Show in Finder") { NSWorkspace.shared.open(store.supportDir) }
+                    }
+                }
+                Text("Every task's full output is kept until the task is deleted. Deleting a task, from its project or the Archive, removes its logs and any copy of the project it worked in.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Background work") {
                 Stepper("Run up to \(store.settings.maxConcurrent) tasks at once",
                         value: $store.settings.maxConcurrent, in: 1...12)
                 Toggle("Notify me when a task finishes or needs me", isOn: $store.settings.notifications)
+                Picker("When a task needs permission", selection: Binding(
+                    get: { store.settings.approvalMinutes },
+                    set: { store.settings.approvalWait = $0 })) {
+                    Text("Ask me, refuse after 2 minutes").tag(2)
+                    Text("Ask me, refuse after 5 minutes").tag(5)
+                    Text("Ask me, refuse after 15 minutes").tag(15)
+                    Text("Ask me, refuse after an hour").tag(60)
+                    Text("Ask me, and wait for an answer").tag(-1)
+                    Text("Don't ask: refuse at once").tag(0)
+                }
+                Text("A task whose permission mode doesn't cover something stops and asks, here and in a notification. If the question goes unanswered it is refused, the task carries on without it, and its later questions are refused at once until you look at the task again. Applies to tasks started from now on.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("Compact a task's history above", selection: Binding(
                     get: { store.settings.compactLimit },
                     set: { store.settings.compactAbove = $0 })) {
@@ -181,15 +232,38 @@ struct SettingsView: View {
                     get: { store.settings.keepAwake ?? false },
                     set: { store.settings.keepAwake = $0 }))
                 Toggle("Keep the status window above other windows", isOn: $statusFloating)
-                Text("Closing the window leaves Optimus in the menu bar. Tasks that are running when you quit keep going on their own, and Optimus picks them back up the next time it opens. Queued tasks, continuous passes and schedules wait until then.")
+                if Bundle.main.bundleIdentifier != nil {
+                    Toggle("Open Optimus when I log in", isOn: Binding(
+                        get: { opensAtLogin },
+                        set: { setOpensAtLogin($0) }))
+                    if let loginProblem {
+                        Text(loginProblem).font(.caption).foregroundStyle(.orange)
+                    }
+                }
+                Text("Closing the window leaves Optimus in the menu bar. Tasks that are running when you quit keep going on their own, and Optimus picks them back up the next time it opens. Queued tasks, continuous passes and schedules wait until then, so open Optimus at login if you rely on schedules.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
+        .task { storage = await Task.detached { AppStore.storageUsed() }.value }
         .formStyle(.grouped)
         .frame(width: 520)
         .fixedSize(horizontal: false, vertical: true)
-        .onAppear { found = store.resolveClaudePath() }
+        .onAppear {
+            found = store.resolveClaudePath()
+            opensAtLogin = SMAppService.mainApp.status == .enabled
+        }
         .onChange(of: store.settings.claudePath) { found = store.resolveClaudePath() }
+    }
+
+    /// Adds Optimus to, or takes it out of, the login items in System Settings.
+    private func setOpensAtLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            loginProblem = nil
+        } catch {
+            loginProblem = "Could not change this: \(error.localizedDescription) Login items are under General in System Settings."
+        }
+        opensAtLogin = SMAppService.mainApp.status == .enabled
     }
 }
 
