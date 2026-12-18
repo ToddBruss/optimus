@@ -14,6 +14,8 @@ private struct TailState {
     var result: ResultInfo?
     var stopRequested = false
     var stopRequestedAt: Date?
+    /// The stop was a polite interrupt; the process is still open and may yet need ending.
+    var interrupted = false
 }
 
 /// A Claude Code process kept open after a pass so the next message skips its start-up.
@@ -27,6 +29,8 @@ private struct LiveProcess {
     /// Where the next run's output will begin in the log.
     var nextOffset: UInt64 = 0
     var idleSince: Date?
+    /// Started ahead of its first message and not yet given one.
+    var unused = false
 }
 
 @MainActor
@@ -51,6 +55,10 @@ final class AppStore: ObservableObject {
     /// Usage credits on the account, as Claude Code last reported them.
     @Published var credits: UsageCredits? = UsageService.credits()
     private var creditsRefreshing = false
+    /// The last answers the Usage page got, so it opens with something to show.
+    @Published var usageReport: String?
+    var usageAccount: AccountInfo?
+    var usageModels: [ModelTotals] = []
 
     /// Updates the credit figures. With `fetch`, Claude Code is asked for /usage first (which
     /// costs nothing and makes it re-check the account); without, the saved figures are re-read.
@@ -61,9 +69,10 @@ final class AppStore: ObservableObject {
         let environment = Self.childEnvironment()
         creditsRefreshing = true
         Task.detached {
-            if let claude { _ = UsageService.report(claude: claude, directory: directory, environment: environment) }
+            let report = claude.flatMap { UsageService.report(claude: $0, directory: directory, environment: environment) }
             let credits = UsageService.credits()
             await MainActor.run {
+                if let report { AppStore.shared.usageReport = report }
                 if AppStore.shared.credits != credits { AppStore.shared.credits = credits }
                 AppStore.shared.creditsRefreshing = false
             }
@@ -132,6 +141,7 @@ final class AppStore: ObservableObject {
     /// Set when loading corrected saved data, so the correction is written back.
     private var repairedOnLoad = false
     private var timer: Timer?
+    private var reader: Timer?
     private var tickCount = 0
     private var cachedClaudePath: String?
     /// When the last search for claude came up empty, so a missing install isn't re-probed constantly.
@@ -158,6 +168,12 @@ final class AppStore: ObservableObject {
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+        // Output from running tasks is picked up more often than the housekeeping above needs.
+        let reader = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.readRunning() }
+        }
+        RunLoop.main.add(reader, forMode: .common)
+        self.reader = reader
 
         requestNotificationPermission()
         DispatchQueue.main.async { [weak self] in self?.refreshCredits() }
@@ -400,7 +416,10 @@ final class AppStore: ObservableObject {
     func addProject(at url: URL) -> UUID {
         let path = url.standardizedFileURL.path
         if let existing = projects.first(where: { $0.path == path }) { return existing.id }
-        let project = Project(name: url.lastPathComponent, path: path)
+        var project = Project(name: url.lastPathComponent, path: path)
+        project.defaultPermissionMode = Preferences.permissionMode
+        project.defaultModel = Preferences.model
+        project.defaultEffort = Preferences.effort.isEmpty ? nil : Preferences.effort
         projects.append(project)
         return project.id
     }
@@ -461,7 +480,16 @@ final class AppStore: ObservableObject {
             tails[id]?.stopRequested = true
             tails[id]?.stopRequestedAt = Date()
             tasks[i].activity = "Stopping…"
-            if let pid = tasks[i].pid { Self.signal(pid, SIGTERM) }
+            if let process = live[id] {
+                // Ask the open process to drop what it is doing. It stays ready for the next
+                // message, and the session records that the request was interrupted.
+                tails[id]?.interrupted = true
+                let input = process.input
+                let request = Data(#"{"type":"control_request","request_id":"stop-\#(UUID().uuidString)","request":{"subtype":"interrupt"}}"#.utf8 + [0x0A])
+                inputQueue.async { try? input.write(contentsOf: request) }
+            } else if let pid = tasks[i].pid {
+                Self.signal(pid, SIGTERM)
+            }
         case .queued:
             tasks[i].pendingPrompts.removeAll()
             tasks[i].retryAt = nil
@@ -495,6 +523,7 @@ final class AppStore: ObservableObject {
             // Nothing is running, so the next message starts a new session with no memory of this one.
             tasks[i].sessionID = nil
             tasks[i].activity = ""
+            tasks[i].contextTokens = nil
             releaseProcess(id)
         }
         tasks[i].summary = nil
@@ -593,6 +622,9 @@ final class AppStore: ObservableObject {
         """
     }
 
+    /// Sent on Optimus's own initiative to shrink a long history into a summary.
+    static let compactPrompt = "/compact"
+
     /// Messages Optimus sends on the user's behalf; not worth recalling with the up arrow.
     static let cannedPrompts: Set<String> = [
         "Continue where you left off.",
@@ -650,6 +682,7 @@ final class AppStore: ObservableObject {
     func setPermissionMode(_ mode: PermissionMode, for id: UUID, retry: Bool = false) {
         guard let i = index(id) else { return }
         tasks[i].permissionMode = mode
+        rememberChoices(mode: mode, in: tasks[i].projectID)
         if retry {
             send("Permissions have been relaxed. Please retry what was blocked and carry on.", to: id)
         }
@@ -659,6 +692,26 @@ final class AppStore: ObservableObject {
     func setEffort(_ effort: String, for id: UUID) {
         guard let i = index(id) else { return }
         tasks[i].effort = effort.isEmpty ? nil : effort
+        rememberChoices(effort: effort, in: tasks[i].projectID)
+    }
+
+    /// Keeps a choice as the starting point for later tasks: everywhere through user defaults,
+    /// and on the project, which its schedules follow.
+    func rememberChoices(mode: PermissionMode? = nil, model: String? = nil, effort: String? = nil, in projectID: UUID) {
+        let p = projects.firstIndex { $0.id == projectID }
+        if let mode {
+            Preferences.permissionMode = mode
+            if let p, projects[p].defaultPermissionMode != mode { projects[p].defaultPermissionMode = mode }
+        }
+        if let model {
+            Preferences.model = model
+            if let p, projects[p].defaultModel != model { projects[p].defaultModel = model }
+        }
+        if let effort {
+            Preferences.effort = effort
+            let value = effort.isEmpty ? nil : effort
+            if let p, projects[p].defaultEffort != value { projects[p].defaultEffort = value }
+        }
     }
 
     /// Adds permission rules to the task's project and asks Claude to try again.
@@ -717,12 +770,20 @@ final class AppStore: ObservableObject {
                 StreamParser.ingest(StreamParser.parse(Data(line)), into: &events)
             }
         }
+        if run.stopped == true, let last = events.last, case .result(let info) = last.kind, info.isError { events.removeLast() }
+        if run.auto, run.prompt == compactPrompt, let last = events.last, case .result = last.kind { events.removeLast() }
         if let note = run.errorNote {
             events.append(TranscriptEvent(kind: .error(note)))
         }
     }
 
     // MARK: - Engine
+
+    private func readRunning() {
+        guard !tails.isEmpty else { return }
+        for id in tasks.filter({ $0.status == .running }).map(\.id) { pump(id) }
+        startQueued()
+    }
 
     private func tick() {
         tickCount += 1
@@ -769,6 +830,79 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// The arguments a task's process is started with, and a signature of the ones that stay
+    /// fixed for its life, which decides whether an open process can take the next message.
+    private func launchPlan(for task: AgentTask, in project: Project, claude: String) -> (args: [String], signature: String) {
+        var args = ["-p", "--output-format", "stream-json", "--verbose",
+                    // Structured input, so the process can take further messages after this one.
+                    "--input-format", "stream-json",
+                    "--permission-mode", task.permissionMode.rawValue]
+        if !task.model.isEmpty { args += ["--model", task.model] }
+        if let effort = task.effort, !effort.isEmpty { args += ["--effort", effort] }
+        // Everything that is fixed for the life of a process, and so decides whether one can be reused.
+        var fixed = [claude, project.path] + args
+        if let sid = task.sessionID { args += ["--resume", sid] }
+        var extraPrompt: [String] = []
+        if task.continuous { extraPrompt.append(Self.continuousSystemPrompt) }
+        // A brand-new session is told what earlier tasks here did; later passes already know.
+        if task.sessionID == nil, let history = historyContext(for: task, in: project) { extraPrompt.append(history) }
+        if !extraPrompt.isEmpty { args += ["--append-system-prompt", extraPrompt.joined(separator: "\n\n")] }
+        if let allowed = project.allowedTools, !allowed.isEmpty { args += ["--allowedTools"] + allowed }
+        fixed += [task.continuous ? "continuous" : "single"] + (project.allowedTools ?? [])
+        let signature = fixed.joined(separator: "\u{1F}")
+        return (args, signature)
+    }
+
+    /// Starts a task's process with nothing to do yet and keeps it open for its messages.
+    @discardableResult
+    private func openProcess(for id: UUID, run n: Int, args: [String], signature: String,
+                             claude: String, directory: String) throws -> LiveProcess {
+        let dir = logsDir.appendingPathComponent(id.uuidString)
+        let log = dir.appendingPathComponent("run-\(n).jsonl")
+        let err = dir.appendingPathComponent("run-\(n).err")
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        fm.createFile(atPath: log.path, contents: nil)
+        fm.createFile(atPath: err.path, contents: nil)
+        var ends: [Int32] = [0, 0]
+        guard pipe(&ends) == 0 else { throw POSIXError(.EMFILE) }
+        let pid: pid_t
+        do {
+            // Output goes to files and the process gets a session of its own, so it survives
+            // Optimus quitting. Its input is a pipe: when Optimus goes, the pipe closes, and
+            // the process finishes the pass it is on and exits.
+            pid = try Self.spawnDetached(executable: claude, arguments: args,
+                                         environment: Self.childEnvironment(), directory: directory,
+                                         stdin: ends[0], stdout: log.path, stderr: err.path)
+        } catch {
+            close(ends[0]); close(ends[1])
+            throw error
+        }
+        close(ends[0])
+        _ = fcntl(ends[1], F_SETFD, FD_CLOEXEC)
+        // A write to a process that has died should fail quietly, not end Optimus.
+        _ = fcntl(ends[1], F_SETNOSIGPIPE, 1)
+        let process = LiveProcess(pid: pid, input: FileHandle(fileDescriptor: ends[1], closeOnDealloc: true),
+                                  signature: signature, logPath: log.path)
+        live[id] = process
+        return process
+    }
+
+    /// Starts a task's process ahead of its next message, so the few seconds Claude Code takes
+    /// to start are spent while the message is still being typed. It costs no tokens.
+    func prewarm(_ id: UUID) {
+        guard let task = task(id), !task.status.isActive, task.sessionID != nil, live[id] == nil,
+              let claude = resolveClaudePath(), let project = project(task.projectID),
+              FileManager.default.fileExists(atPath: project.path) else { return }
+        let plan = launchPlan(for: task, in: project, claude: claude)
+        if var process = try? openProcess(for: id, run: task.runs.count, args: plan.args, signature: plan.signature,
+                                          claude: claude, directory: project.path) {
+            process.idleSince = Date()
+            process.unused = true
+            live[id] = process
+        }
+    }
+
     @discardableResult
     private func startRun(_ id: UUID) -> Bool {
         guard let i = index(id) else { return false }
@@ -800,28 +934,16 @@ final class AppStore: ObservableObject {
             return fail("The project folder \(project.displayPath) is missing.")
         }
 
-        let dir = logsDir.appendingPathComponent(id.uuidString)
         let n = task.runs.count
+        let (args, signature) = launchPlan(for: task, in: project, claude: claude)
 
-        var args = ["-p", "--output-format", "stream-json", "--verbose",
-                    // Structured input, so the process can take further messages after this one.
-                    "--input-format", "stream-json",
-                    "--permission-mode", task.permissionMode.rawValue]
-        if !task.model.isEmpty { args += ["--model", task.model] }
-        if let effort = task.effort, !effort.isEmpty { args += ["--effort", effort] }
-        // Everything that is fixed for the life of a process, and so decides whether one can be reused.
-        var fixed = [claude, project.path] + args
-        if let sid = task.sessionID { args += ["--resume", sid] }
-        var extraPrompt: [String] = []
-        if task.continuous { extraPrompt.append(Self.continuousSystemPrompt) }
-        // A brand-new session is told what earlier tasks here did; later passes already know.
-        if task.sessionID == nil, let history = historyContext(for: task, in: project) { extraPrompt.append(history) }
-        if !extraPrompt.isEmpty { args += ["--append-system-prompt", extraPrompt.joined(separator: "\n\n")] }
-        if let allowed = project.allowedTools, !allowed.isEmpty { args += ["--allowedTools"] + allowed }
-        fixed += [task.continuous ? "continuous" : "single"] + (project.allowedTools ?? [])
-        let signature = fixed.joined(separator: "\u{1F}")
-
-        guard let line = ImageAttachment.inputLine(text: pending.text, images: pending.images ?? []) else {
+        var outgoing = pending.text
+        let compacting = pending.auto && pending.text == Self.compactPrompt
+        if task.cutOff == true, !compacting {
+            outgoing = "[The previous request was stopped before it finished. Do not continue it unless this message asks you to.]\n\n" + outgoing
+            tasks[i].cutOff = nil
+        }
+        guard let line = ImageAttachment.inputLine(text: outgoing, images: pending.images ?? []) else {
             return fail("Could not prepare the message to send.")
         }
         let message = Data(line.utf8)
@@ -837,44 +959,32 @@ final class AppStore: ObservableObject {
             pid = process.pid
             // Start after anything it wrote on its own since the last pass ended.
             let size = (try? FileManager.default.attributesOfItem(atPath: process.logPath)[.size] as? NSNumber)?.uint64Value
-            startOffset = max(process.nextOffset, size ?? 0)
             record = RunRecord(prompt: pending.text, auto: pending.auto, logPath: process.logPath, startedAt: now)
-            record.logStart = startOffset
-            if let previous = tasks[i].runs.lastIndex(where: { $0.logPath == process.logPath }) {
-                tasks[i].runs[previous].logEnd = startOffset
+            // One started ahead of time has the whole log to itself.
+            if !process.unused {
+                startOffset = max(process.nextOffset, size ?? 0)
+                record.logStart = startOffset
+                if let previous = tasks[i].runs.lastIndex(where: { $0.logPath == process.logPath }) {
+                    tasks[i].runs[previous].logEnd = startOffset
+                }
             }
             live[id]?.idleSince = nil
+            live[id]?.unused = false
             let input = process.input
             inputQueue.async { try? input.write(contentsOf: message) }
         } else {
             releaseProcess(id)
-            let log = dir.appendingPathComponent("run-\(n).jsonl")
-            let err = dir.appendingPathComponent("run-\(n).err")
-            var ends: [Int32] = [0, 0]
+            let process: LiveProcess
             do {
-                let fm = FileManager.default
-                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                fm.createFile(atPath: log.path, contents: nil)
-                fm.createFile(atPath: err.path, contents: nil)
-                guard pipe(&ends) == 0 else { throw POSIXError(.EMFILE) }
-                // Output goes to files and the process gets a session of its own, so it survives
-                // Optimus quitting. Its input is a pipe: when Optimus goes, the pipe closes, and
-                // the process finishes the pass it is on and exits.
-                pid = try Self.spawnDetached(executable: claude, arguments: args,
-                                             environment: Self.childEnvironment(), directory: project.path,
-                                             stdin: ends[0], stdout: log.path, stderr: err.path)
+                process = try openProcess(for: id, run: n, args: args, signature: signature,
+                                          claude: claude, directory: project.path)
             } catch {
-                if ends[0] > 0 { close(ends[0]); close(ends[1]) }
                 return fail("Could not start Claude Code: \(error.localizedDescription)")
             }
-            close(ends[0])
-            _ = fcntl(ends[1], F_SETFD, FD_CLOEXEC)
-            // A write to a process that has died should fail quietly, not end Optimus.
-            _ = fcntl(ends[1], F_SETNOSIGPIPE, 1)
-            let input = FileHandle(fileDescriptor: ends[1], closeOnDealloc: true)
-            live[id] = LiveProcess(pid: pid, input: input, signature: signature, logPath: log.path)
+            pid = process.pid
+            let input = process.input
             inputQueue.async { try? input.write(contentsOf: message) }
-            record = RunRecord(prompt: pending.text, auto: pending.auto, logPath: log.path, startedAt: now)
+            record = RunRecord(prompt: pending.text, auto: pending.auto, logPath: process.logPath, startedAt: now)
         }
 
         if task.sessionID == nil { record.newSession = true }
@@ -886,7 +996,7 @@ final class AppStore: ObservableObject {
         tasks[i].startedAt = now
         tasks[i].finishedAt = nil
         tasks[i].updatedAt = now
-        tasks[i].activity = startOffset > 0 ? "Working…" : "Starting…"
+        tasks[i].activity = compacting ? "Compacting history…" : startOffset > 0 ? "Working…" : "Starting…"
         transcripts[id, default: []] += Self.promptEvents(pending.text, auto: pending.auto, images: pending.images)
         tails[id] = TailState(runIndex: n, offset: startOffset, ownChild: true)
         return true
@@ -931,9 +1041,17 @@ final class AppStore: ObservableObject {
         let pid = tasks[i].pid
         if isAlive(tail: tail, pid: pid) {
             // Asked to stop but still going after a grace period: stop asking nicely.
-            if let asked = tail.stopRequestedAt, Date().timeIntervalSince(asked) > 6, let pid {
-                Self.signal(pid, SIGKILL)
-                tails[id]?.stopRequestedAt = nil
+            if let asked = tail.stopRequestedAt, let pid {
+                let waited = Date().timeIntervalSince(asked)
+                if tail.interrupted, waited > 3 {
+                    // The interrupt went unanswered: end the process instead.
+                    tails[id]?.interrupted = false
+                    tails[id]?.stopRequestedAt = Date()
+                    Self.signal(pid, SIGTERM)
+                } else if !tail.interrupted, waited > 6 {
+                    Self.signal(pid, SIGKILL)
+                    tails[id]?.stopRequestedAt = nil
+                }
             }
             return
         }
@@ -1005,6 +1123,8 @@ final class AppStore: ObservableObject {
             task.activity = call.summary.isEmpty ? call.name : "\(call.name): \(call.summary)"
         case .toolResult:
             break
+        case .context(let tokens):
+            task.contextTokens = tokens
         case .rateLimit(var info):
             // Only note a change: this arrives with every request, and the timestamp alone
             // shouldn't trigger a save each time.
@@ -1046,12 +1166,16 @@ final class AppStore: ObservableObject {
         tails[id] = nil
         let now = Date()
         var task = tasks[i]
-        if let result = tail.result, !result.isError, !tail.stopRequested, live[id] != nil {
+        var status: Int32 = 0
+        let answered = tail.result.map { !$0.isError || tail.interrupted } ?? false
+        if answered, !tail.stopRequested || tail.interrupted, let process = live[id],
+           waitpid(process.pid, &status, WNOHANG) == 0 {
             // The process stays open for the next message; note where its output has got to.
             live[id]?.idleSince = now
             live[id]?.nextOffset = tail.offset - UInt64(tail.buffer.count)
         } else {
             releaseProcess(id)
+            if tail.stopRequested { task.cutOff = true }
         }
         task.pid = nil
         task.activity = ""
@@ -1060,7 +1184,24 @@ final class AppStore: ObservableObject {
         var events = transcripts[id] ?? []
         var notify: String?
 
+        let run = task.runs[tail.runIndex]
+        if run.auto, run.prompt == Self.compactPrompt, !tail.stopRequested {
+            // A compaction is housekeeping: it never changes how the task turned out.
+            if let result = tail.result, !result.isError { task.contextTokens = nil }
+            if let last = events.last, case .result = last.kind { events.removeLast() }
+            task.status = task.pendingPrompts.isEmpty ? (task.afterCompact ?? .completed) : .queued
+            task.afterCompact = nil
+            if task.status != .queued { task.finishedAt = now }
+            tasks[i] = task
+            transcripts[id] = events
+            startQueued()
+            return
+        }
+
         if tail.stopRequested {
+            // An interrupted pass reports itself as an error; that isn't news to whoever stopped it.
+            if let last = events.last, case .result(let info) = last.kind, info.isError { events.removeLast() }
+            task.runs[tail.runIndex].stopped = true
             task.status = .stopped
             task.pendingPrompts.removeAll { $0.auto }
         } else if let result = tail.result, !result.isError {
@@ -1130,6 +1271,15 @@ final class AppStore: ObservableObject {
             task.finishedAt = now
             task.unread = !(selectedTaskID == id && selection == .project(task.projectID))
             if settings.recentOrder?.contains(id) == true { settings.recentOrder?.removeAll { $0 == id } }
+        }
+        // A long history is re-read on every step. Shrink it now, while it is still cached
+        // and cheap to read, rather than when the task is next picked up.
+        let limit = settings.compactLimit
+        if limit > 0, (task.contextTokens ?? 0) > limit, !tail.stopRequested,
+           let result = tail.result, !result.isError, [.completed, .blocked, .queued].contains(task.status) {
+            task.afterCompact = task.status == .queued ? nil : task.status
+            task.pendingPrompts.insert(PendingPrompt(text: Self.compactPrompt, auto: true), at: 0)
+            task.status = .queued
         }
         tasks[i] = task
         transcripts[id] = events

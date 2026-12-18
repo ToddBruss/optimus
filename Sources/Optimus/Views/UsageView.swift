@@ -4,9 +4,11 @@ import SwiftUI
 struct UsageView: View {
     @EnvironmentObject var store: AppStore
 
-    @State private var account = AccountInfo()
-    @State private var report: String?
-    @State private var models: [ModelTotals] = []
+    @State private var account = AppStore.shared.usageAccount ?? AccountInfo()
+    @State private var fetchedReport: String?
+    @State private var models: [ModelTotals] = AppStore.shared.usageModels
+    /// The newest report: this page's own, or the one the app last fetched in the background.
+    private var report: String? { fetchedReport ?? store.usageReport }
     @State private var loading = false
     @State private var updatedAt: Date?
 
@@ -56,9 +58,9 @@ struct UsageView: View {
             VStack(alignment: .leading, spacing: 18) {
                 if let credits = store.credits { creditsSection(credits) }
                 accountSection
-                reportSection
                 spendSection
                 if !byProject.isEmpty || !models.isEmpty { breakdownSection }
+                reportSection
             }
             .padding(20)
             .frame(maxWidth: 980, alignment: .leading)
@@ -312,15 +314,17 @@ struct UsageView: View {
         async let fetchedAccount = Task.detached {
             UsageService.account(claude: claude, directory: directory, environment: environment)
         }.value
-        async let fetchedReport = Task.detached {
+        async let pendingReport = Task.detached {
             UsageService.report(claude: claude, directory: directory, environment: environment)
         }.value
         async let fetchedModels = Task.detached { UsageService.modelTotals(logsByTask: logPaths) }.value
         account = await fetchedAccount
-        report = await fetchedReport
+        if let latest = await pendingReport { self.fetchedReport = latest; store.usageReport = latest }
+        store.usageAccount = account
         // Asking for the report made Claude Code re-check the account; pick up the fresh figures.
         store.refreshCredits(fetch: false)
         models = await fetchedModels
+        store.usageModels = models
         updatedAt = Date()
     }
 }

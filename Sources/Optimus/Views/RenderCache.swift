@@ -21,6 +21,12 @@ enum RenderCache {
         return cache
     }()
 
+    private static let linkedText: NSCache<NSString, Box<Text?>> = {
+        let cache = NSCache<NSString, Box<Text?>>()
+        cache.countLimit = 3000
+        return cache
+    }()
+
     static func markdown(_ text: String) -> [MarkdownBlock] {
         let key = text as NSString
         if let hit = blocks.object(forKey: key) { return hit.value }
@@ -34,6 +40,15 @@ enum RenderCache {
         if let hit = attributed.object(forKey: key) { return hit.value }
         let value = MarkdownInline.attributed(source)
         attributed.setObject(Box(value), forKey: key)
+        return value
+    }
+
+    /// The link-tagged form of `inline`, or nil when the text has no links.
+    static func linked(_ source: String) -> Text? {
+        let key = source as NSString
+        if let hit = linkedText.object(forKey: key) { return hit.value }
+        let value = MarkdownInline.linked(inline(source))
+        linkedText.setObject(Box(value), forKey: key)
         return value
     }
 

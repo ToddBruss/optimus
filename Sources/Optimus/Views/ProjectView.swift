@@ -142,6 +142,34 @@ struct TaskRow: View {
 
 // MARK: - New task
 
+/// What the Start Task menu command runs: published by the new-task composer of the frontmost
+/// window while it has something to start, so the command is dimmed everywhere else.
+struct StartTaskAction {
+    let run: () -> Void
+}
+
+private struct StartTaskKey: FocusedValueKey {
+    typealias Value = StartTaskAction
+}
+
+extension FocusedValues {
+    var startTask: StartTaskAction? {
+        get { self[StartTaskKey.self] }
+        set { self[StartTaskKey.self] = newValue }
+    }
+}
+
+/// File > Start Task.
+struct StartTaskCommand: View {
+    @FocusedValue(\.startTask) private var action
+
+    var body: some View {
+        Button("Start Task") { action?.run() }
+            .keyboardShortcut(.return, modifiers: .command)
+            .disabled(action == nil)
+    }
+}
+
 struct NewTaskView: View {
     @EnvironmentObject var store: AppStore
     let project: Project
@@ -159,6 +187,7 @@ struct NewTaskView: View {
     @FocusState private var focused: Bool
 
     private var trimmed: String { prompt.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canStart: Bool { !trimmed.isEmpty || !images.isEmpty }
 
     var body: some View {
         ScrollView {
@@ -227,7 +256,8 @@ struct NewTaskView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(trimmed.isEmpty && images.isEmpty)
+                    .disabled(!canStart)
+                    .help("Start this task (⌘↩)")
                 }
 
                 GroupBox {
@@ -299,15 +329,21 @@ struct NewTaskView: View {
             .frame(maxWidth: .infinity)
         }
         .onAppear {
-            mode = project.defaultPermissionMode
-            model = project.defaultModel
-            effort = project.defaultEffort ?? ""
+            mode = Preferences.permissionMode
+            model = Preferences.model
+            effort = Preferences.effort
             prompt = store.promptDrafts[project.id] ?? ""
             focused = true
             loadShortcuts()
         }
+        // A choice is kept as soon as it is made, not only once a task is started with it.
+        .onChange(of: mode) { store.rememberChoices(mode: mode, in: project.id) }
+        .onChange(of: model) { store.rememberChoices(model: model, in: project.id) }
+        .onChange(of: effort) { store.rememberChoices(effort: effort, in: project.id) }
         .onChange(of: prompt) { store.promptDrafts[project.id] = prompt.isEmpty ? nil : prompt }
         .pastesImages(when: focused) { images += $0 }
+        // File > Start Task (⌘↩) runs this while there is something to start.
+        .focusedSceneValue(\.startTask, canStart ? StartTaskAction(run: start) : nil)
     }
 
     private func loadShortcuts() {
@@ -329,18 +365,15 @@ struct NewTaskView: View {
         }
         guard !trimmed.isEmpty || !images.isEmpty else { return }
         let text = trimmed.isEmpty ? "Take a look at the attached image\(images.count == 1 ? "" : "s")." : trimmed
-        // Remember the choices as this project's defaults.
-        if let i = store.projects.firstIndex(where: { $0.id == project.id }) {
-            store.projects[i].defaultPermissionMode = mode
-            store.projects[i].defaultModel = model
-            store.projects[i].defaultEffort = effort.isEmpty ? nil : effort
-        }
+        store.rememberChoices(mode: mode, model: model, effort: effort, in: project.id)
         let budget = Double(budgetText.replacingOccurrences(of: "$", with: "").trimmingCharacters(in: .whitespaces))
         let id = store.createTask(projectID: project.id, prompt: text, continuous: continuous,
                                   maxIterations: maxIterations, permissionMode: mode, model: model, effort: effort,
                                   budgetUSD: continuous ? budget.flatMap { $0 > 0 ? $0 : nil } : nil,
                                   images: images)
         prompt = ""
+        // Dropped here too: this view is replaced by the task before it can react to the empty prompt.
+        store.promptDrafts[project.id] = nil
         images = []
         recall.reset()
         store.selectedTaskID = id
@@ -618,6 +651,11 @@ struct TaskDetailView: View {
                     .help("Reasoning effort. Lower is quicker and cheaper. A change applies from the next pass or message.")
                     if !task.model.isEmpty { Text(task.model.capitalized) }
                     if task.turns > 0 { Text(task.turns == 1 ? "1 turn" : "\(task.turns) turns") }
+                    if let context = task.contextTokens, context > 0 {
+                        Text("\(formatTokens(context)) context")
+                            .foregroundStyle(context > 200_000 ? Color.orange : Color.secondary)
+                            .help("How much conversation every step of this task re-reads. Smaller is cheaper and faster. Optimus compacts it automatically past the limit in Settings; /clear empties it.")
+                    }
                     if task.costUSD > 0 {
                         Text(task.budgetUSD.map { "\(formatCost(task.costUSD)) of \(formatCost($0))" }
                              ?? formatCost(task.costUSD))
@@ -703,6 +741,10 @@ struct TaskDetailView: View {
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12)))
                 .onSubmit(sendReply)
+                // Claude Code takes a few seconds to start; begin as soon as a message is under way.
+                .onChange(of: reply) { old, new in
+                    if old.isEmpty, !new.isEmpty { store.prewarm(task.id) }
+                }
                 .onKeyPress(.upArrow) { recallPrompt(older: true) }
                 .onKeyPress(.downArrow) { recallPrompt(older: false) }
                 .help("Press ↑ to bring back an earlier prompt")

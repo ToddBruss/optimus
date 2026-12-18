@@ -93,7 +93,8 @@ struct EventRow: View {
         switch event.kind {
         case .userPrompt(let text, let auto):
             if auto {
-                Label("Optimus asked Claude to keep going", systemImage: "repeat")
+                Label(text == AppStore.compactPrompt ? "Optimus compacted the history to save tokens" : "Optimus asked Claude to keep going",
+                      systemImage: text == AppStore.compactPrompt ? "arrow.down.right.and.arrow.up.left" : "repeat")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -148,16 +149,18 @@ struct EventRow: View {
             .foregroundStyle(.secondary)
 
         case .error(let text):
+            // The message is in the normal text colour: red on a red tint is hard to read. The
+            // icon, tint and outline are what mark it as an error.
             Label {
                 Text(text).textSelection(.enabled)
             } icon: {
-                Image(systemName: "exclamationmark.triangle.fill")
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
             }
             .font(.callout)
-            .foregroundStyle(.red)
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.red.opacity(0.35)))
 
         case .note(let text):
             Label(text, systemImage: "info.circle")

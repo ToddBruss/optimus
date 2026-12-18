@@ -317,7 +317,7 @@ struct MarkdownText: View {
     }
 
     private func inline(_ source: String) -> some View {
-        Text(RenderCache.inline(source))
+        InlineText(source: source)
             .lineSpacing(3)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -346,6 +346,78 @@ enum MarkdownInline {
             }
         }
         return result
+    }
+
+    /// The same text built run by run, with each link run tagged so its frame can be read back
+    /// after layout. Nil when the text has no links, which is most of the time.
+    static func linked(_ attributed: AttributedString) -> Text? {
+        guard attributed.runs.contains(where: { $0.link != nil }) else { return nil }
+        var result = Text(verbatim: "")
+        for run in attributed.runs {
+            var piece = Text(AttributedString(attributed[run.range]))
+            if let url = run.link { piece = piece.customAttribute(LinkAttribute(url: url)) }
+            result = Text("\(result)\(piece)")
+        }
+        return result
+    }
+}
+
+private struct LinkAttribute: TextAttribute {
+    let url: URL
+}
+
+/// One line of inline Markdown. Selectable text shows the I-beam over everything, links
+/// included, so each link gets a region laid over it that shows the arrow and takes the click.
+struct InlineText: View {
+    let source: String
+    @Environment(\.openURL) private var openURL
+
+    private struct LinkRegion: Identifiable {
+        let id: Int
+        let rect: CGRect
+        let url: URL
+    }
+
+    var body: some View {
+        if let linked = RenderCache.linked(source) {
+            linked.overlayPreferenceValue(Text.LayoutKey.self) { layouts in
+                GeometryReader { proxy in
+                    ForEach(regions(in: layouts, proxy: proxy)) { region in
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .frame(width: region.rect.width, height: region.rect.height)
+                            .pointerStyle(.default)
+                            .onTapGesture { openURL(region.url) }
+                            .contextMenu {
+                                Button("Open Link") { openURL(region.url) }
+                                Button("Copy Link") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(region.url.absoluteString, forType: .string)
+                                }
+                            }
+                            .offset(x: region.rect.minX, y: region.rect.minY)
+                    }
+                }
+            }
+        } else {
+            Text(RenderCache.inline(source))
+        }
+    }
+
+    /// A link that wraps is several runs, one per line, so it gets a region for each.
+    private func regions(in layouts: [Text.LayoutKey.AnchoredLayout], proxy: GeometryProxy) -> [LinkRegion] {
+        var regions: [LinkRegion] = []
+        for anchored in layouts {
+            let origin = proxy[anchored.origin]
+            for line in anchored.layout {
+                for run in line {
+                    guard let link = run[LinkAttribute.self] else { continue }
+                    let rect = run.typographicBounds.rect.offsetBy(dx: origin.x, dy: origin.y)
+                    regions.append(LinkRegion(id: regions.count, rect: rect, url: link.url))
+                }
+            }
+        }
+        return regions
     }
 }
 
@@ -421,7 +493,7 @@ struct MarkdownTable: View {
 
     private func cell(_ text: String, column: Int) -> some View {
         let alignment = column < alignments.count ? alignments[column] : .leading
-        return Text(RenderCache.inline(text))
+        return InlineText(source: text)
             .textSelection(.enabled)
             .multilineTextAlignment(alignment == .trailing ? .trailing : alignment == .center ? .center : .leading)
             .padding(.horizontal, 12)

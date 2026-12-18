@@ -13,6 +13,7 @@ struct OptimusApp: App {
             RootView()
                 .environmentObject(store)
                 .frame(minWidth: 940, minHeight: 560)
+                .remembersWindowFrame(as: "OptimusMainWindow")
         }
         .defaultSize(width: 1220, height: 780)
         .commands {
@@ -26,6 +27,7 @@ struct OptimusApp: App {
                     store.showMainWindow.send()
                 }
                 .keyboardShortcut("n")
+                StartTaskCommand()
                 Button("Add Project…") { ProjectPicker.addProject(to: store) }
                     .keyboardShortcut("o")
             }
@@ -40,6 +42,7 @@ struct OptimusApp: App {
             StatusWindowView()
                 .environmentObject(store)
                 .frame(minWidth: 320, minHeight: 240)
+                .remembersWindowFrame(as: "OptimusStatusWindow")
         }
         .defaultSize(width: 380, height: 460)
         .defaultPosition(.topTrailing)
@@ -163,6 +166,17 @@ struct SettingsView: View {
                 Stepper("Run up to \(store.settings.maxConcurrent) tasks at once",
                         value: $store.settings.maxConcurrent, in: 1...12)
                 Toggle("Notify me when a task finishes or needs me", isOn: $store.settings.notifications)
+                Picker("Compact a task's history above", selection: Binding(
+                    get: { store.settings.compactLimit },
+                    set: { store.settings.compactAbove = $0 })) {
+                    Text("Never").tag(0)
+                    Text("100k tokens").tag(100_000)
+                    Text("150k tokens").tag(150_000)
+                    Text("250k tokens").tag(250_000)
+                    Text("400k tokens").tag(400_000)
+                }
+                Text("Every step of a task re-reads its whole history. Past this size, Optimus has Claude replace the history with a summary when a pass ends, which makes later steps cheaper and quicker. Fine detail from early in the task can be lost.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("Keep the Mac awake while a task is running", isOn: Binding(
                     get: { store.settings.keepAwake ?? false },
                     set: { store.settings.keepAwake = $0 }))
@@ -176,5 +190,64 @@ struct SettingsView: View {
         .fixedSize(horizontal: false, vertical: true)
         .onAppear { found = store.resolveClaudePath() }
         .onChange(of: store.settings.claudePath) { found = store.resolveClaudePath() }
+    }
+}
+
+/// Puts a window back where it was, at the size it was, and records every move and resize in
+/// user defaults. This is done by hand because the frame SwiftUI restores for these windows
+/// can't be relied on.
+private struct WindowFrameMemory: NSViewRepresentable {
+    let name: String
+
+    func makeNSView(context: Context) -> NSView { Probe(name: name) }
+    func updateNSView(_ view: NSView, context: Context) {}
+
+    final class Probe: NSView {
+        private let key: String
+        private var watching = false
+
+        init(name: String) {
+            // A test copy running on other data keeps its own record.
+            let test = ProcessInfo.processInfo.environment["OPTIMUS_HOME"] != nil
+            key = "windowFrame." + name + (test ? ".test" : "")
+            super.init(frame: .zero)
+        }
+        required init?(coder: NSCoder) { fatalError("not used") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window, !watching else { return }
+            watching = true
+            // After SwiftUI has placed the window, so this is what sticks.
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window else { return }
+                self.restore(window)
+                let center = NotificationCenter.default
+                for event in [NSWindow.didMoveNotification, NSWindow.didEndLiveResizeNotification, NSWindow.didResizeNotification] {
+                    center.addObserver(self, selector: #selector(self.save(_:)), name: event, object: window)
+                }
+            }
+        }
+
+        private func restore(_ window: NSWindow) {
+            guard let text = UserDefaults.standard.string(forKey: key) else { return }
+            let frame = NSRectFromString(text)
+            // Only if it would still be reachable: the display it was on may be gone.
+            guard frame.width >= 200, frame.height >= 150,
+                  NSScreen.screens.contains(where: { $0.visibleFrame.intersection(frame).width > 80
+                      && $0.visibleFrame.intersection(frame).height > 80 }) else { return }
+            window.setFrame(frame, display: true)
+        }
+
+        @objc private func save(_ note: Notification) {
+            guard let window = note.object as? NSWindow, !window.styleMask.contains(.fullScreen) else { return }
+            UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: key)
+        }
+    }
+}
+
+extension View {
+    func remembersWindowFrame(as name: String) -> some View {
+        background(WindowFrameMemory(name: name).frame(width: 0, height: 0))
     }
 }

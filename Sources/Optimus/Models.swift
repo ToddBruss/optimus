@@ -132,6 +132,8 @@ struct RunRecord: Codable, Hashable {
     /// runs to the same file. Nil means the start of the file, and its end.
     var logStart: UInt64?
     var logEnd: UInt64?
+    /// The user stopped this run.
+    var stopped: Bool?
     var turns: Int = 0
     var errorNote: String?
     var images: [String]?
@@ -171,6 +173,13 @@ struct AgentTask: Identifiable, Codable {
     var retryAt: Date?
     /// Reasoning effort (low … max); nil leaves it to Claude Code.
     var effort: String?
+    /// The last pass was cut off by ending its process, so the session holds a request that
+    /// was never answered. The next message tells Claude not to pick it back up.
+    var cutOff: Bool?
+    /// How many tokens of conversation the last request carried. Every step re-reads this much.
+    var contextTokens: Int?
+    /// What the task's status goes back to once a history compaction has finished.
+    var afterCompact: TaskStatus?
 
     var createdAt = Date()
     var updatedAt = Date()
@@ -233,6 +242,10 @@ struct AppSettings: Codable, Hashable {
     var keepAwake: Bool?
     /// The most recent usage-limit status Claude Code reported during a task.
     var rateLimit: RateLimitInfo?
+    /// Compact a task's history once it carries more than this many tokens. nil means the
+    /// default; 0 turns it off.
+    var compactAbove: Int?
+    var compactLimit: Int { compactAbove ?? 150_000 }
 }
 
 /// Turns a Markdown reply into a plain one-line snippet for cards and lists.
@@ -372,4 +385,23 @@ enum Effort {
         ("", "Default"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra high"), ("max", "Max"),
     ]
     static func label(_ id: String?) -> String { choices.first { $0.id == (id ?? "") }?.label ?? (id ?? "Default") }
+}
+
+/// The choices last made for a task, kept in user defaults so they carry over to the next
+/// task, project and launch without being set again.
+enum Preferences {
+    private static let defaults = UserDefaults.standard
+
+    static var permissionMode: PermissionMode {
+        get { defaults.string(forKey: "taskPermissionMode").flatMap(PermissionMode.init(rawValue:)) ?? .auto }
+        set { defaults.set(newValue.rawValue, forKey: "taskPermissionMode") }
+    }
+    static var model: String {
+        get { defaults.string(forKey: "taskModel") ?? "" }
+        set { defaults.set(newValue, forKey: "taskModel") }
+    }
+    static var effort: String {
+        get { defaults.string(forKey: "taskEffort") ?? "" }
+        set { defaults.set(newValue, forKey: "taskEffort") }
+    }
 }

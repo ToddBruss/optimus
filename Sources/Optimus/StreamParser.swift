@@ -9,6 +9,8 @@ enum StreamItem {
     case toolResult(id: String, content: String, isError: Bool)
     case result(ResultInfo)
     case rateLimit(RateLimitInfo)
+    /// How many tokens of conversation a request carried.
+    case context(Int)
 }
 
 enum StreamParser {
@@ -35,7 +37,14 @@ enum StreamParser {
         case "assistant":
             guard let message = obj["message"] as? [String: Any],
                   let content = message["content"] as? [[String: Any]] else { return [] }
-            return content.compactMap { block in
+            var size: [StreamItem] = []
+            // Requests made by subagents carry their own, separate conversations.
+            if obj["parent_tool_use_id"] as? String == nil, let usage = message["usage"] as? [String: Any] {
+                let tokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                    .reduce(0) { $0 + ((usage[$1] as? NSNumber)?.intValue ?? 0) }
+                if tokens > 0 { size = [.context(tokens)] }
+            }
+            return size + content.compactMap { block -> StreamItem? in
                 switch block["type"] as? String {
                 case "text":
                     guard let raw = block["text"] as? String else { return nil }
@@ -106,7 +115,7 @@ enum StreamParser {
     static func ingest(_ items: [StreamItem], into events: inout [TranscriptEvent]) {
         for item in items {
             switch item {
-            case .sessionInit, .rateLimit:
+            case .sessionInit, .rateLimit, .context:
                 break
             case .text(let t):
                 events.append(TranscriptEvent(kind: .assistantText(t)))
